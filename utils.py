@@ -22,6 +22,10 @@ from urllib.parse import quote_plus
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
+INDEX_MESSAGE_LINK = re.compile(
+    r"(https://)?(t\.me/|telegram\.me/|telegram\.dog/)(c/)?(\d+|[a-zA-Z_0-9]+)/(\d+)$"
+)
+
 BTN_URL_REGEX = re.compile(
     r"(\[([^\[]+?)\]\((buttonurl|buttonalert):(?:/{0,2})(.+?)(:same)?\))"
 )
@@ -50,12 +54,22 @@ class temp(object):
 #please give credits https://github.com/MN-BOTS/ShobanaFilterBot
 from pyrogram.enums import ChatMemberStatus
 from database.users_chats_db import db
-from info import REQUEST_FSUB_MODE  # Import from your info.py
+from info import RANDOM_FSUB, REQUEST_FSUB_MODE
 
 JOIN_REQUEST_USERS = {}
 
-async def is_subscribed(user_id: int, client) -> bool:
-    auth_channels = await db.get_auth_channels()
+async def get_fixed_fsub_channels():
+    if RANDOM_FSUB:
+        from random_fsub import rotation
+
+        fixed = await rotation.fixed()
+        if fixed is not None:
+            return [fixed]
+    return await db.get_auth_channels()
+
+
+async def is_subscribed(user_id: int, client, *, channels=None) -> bool:
+    auth_channels = await get_fixed_fsub_channels() if channels is None else channels
     if not auth_channels:
         return True  # No channels to check
 
@@ -135,9 +149,9 @@ async def get_chat_join_link(
     )
 
 
-async def create_invite_links(client) -> dict:
+async def create_invite_links(client, *, channels=None) -> dict:
     links = {}
-    auth_channels = await db.get_auth_channels()
+    auth_channels = await get_fixed_fsub_channels() if channels is None else channels
     for channel in auth_channels:
         link = await get_chat_join_link(client, int(channel), purpose="fsub")
         if link:
@@ -402,7 +416,7 @@ def split_quotes(text: str) -> List:
         key = text[0] + text[0]
     return list(filter(None, [key, rest]))
 
-def parser(text, keyword):
+def parser(text, keyword, *, alert_prefix="alertmessage"):
     if "buttonalert" in text:
         text = (text.replace("\n", "\\n").replace("\t", "\\t"))
     buttons = []
@@ -427,12 +441,12 @@ def parser(text, keyword):
                 if bool(match.group(5)) and buttons:
                     buttons[-1].append(InlineKeyboardButton(
                         text=match.group(2),
-                        callback_data=f"alertmessage:{i}:{keyword}"
+                        callback_data=f"{alert_prefix}:{i}:{keyword}"
                     ))
                 else:
                     buttons.append([InlineKeyboardButton(
                         text=match.group(2),
-                        callback_data=f"alertmessage:{i}:{keyword}"
+                        callback_data=f"{alert_prefix}:{i}:{keyword}"
                     )])
                 i += 1
                 alerts.append(match.group(4))
