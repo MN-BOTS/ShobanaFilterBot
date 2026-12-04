@@ -29,7 +29,7 @@ class Collection:
 
     def _find(self, query, projection, **options):
         self.assert_projection = projection
-        ids = self.ids.intersection(query['_id']['$in']) if '$in' in query['_id'] else self.ids
+        ids = self.ids.intersection(query['_id']['$in']) if '$in' in query['_id'] else {i for i in self.ids if i > query['_id']['$gt']}
         cursor = Cursor({'_id': file_id} for file_id in sorted(ids))
         self.cursors.append(cursor)
         return cursor
@@ -75,3 +75,19 @@ class CatalogDuplicatesTest(IsolatedAsyncioTestCase):
             await delete_duplicates(cols, DuplicatePlan((('A', 0, (1,)),), 1, False), (1, 2), on_delete=MagicMock())
         for col in cols:
             col.delete_many.assert_not_awaited()
+
+    async def test_complete_groups_and_resume_after_batch_boundary(self):
+        cols = [Collection(i, ['A', 'B', 'C']) for i in range(1, 5)]
+        scanned = []
+        async def progress(count):
+            scanned.append(count)
+        first = await find_duplicates(cols, lambda _: 0, max_copies=2, whole_groups=True, on_scan=progress)
+        self.assertEqual(first.copies, 3)  # Never split a file's copies across pages.
+        self.assertEqual(first.groups[0], ('A', 0, (1, 2, 3)))
+        self.assertEqual(scanned, [4])
+        await delete_duplicates(cols, first, (1, 2, 3, 4), on_delete=MagicMock())
+        second = await find_duplicates(cols, lambda _: 0, max_copies=2, whole_groups=True, after='A')
+        self.assertEqual(second.groups[0][0], 'B')
+        await delete_duplicates(cols, second, (1, 2, 3, 4), on_delete=MagicMock())
+        third = await find_duplicates(cols, lambda _: 0, max_copies=2, whole_groups=True, after='B')
+        self.assertEqual(third.groups[0][0], 'C')

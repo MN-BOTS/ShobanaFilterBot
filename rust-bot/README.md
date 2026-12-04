@@ -4,6 +4,8 @@ The root Dockerfile builds one image containing the **Python Telegram bot** and 
 
 ## Deploy the combined image on Koyeb
 
+For deployment without GitHub Actions or GHCR, see the [Koyeb source-build and manual registry instructions](../README.md#koyeb). The steps below are the optional Actions-based alternative.
+
 1. After a push to `Test`, open **Actions → Build and deploy Shobana hybrid → Summary**. Copy the new tag under **GHCR image published**. The package name still ends in `-rust` for compatibility, but **new tags from the hybrid workflow** contain both languages. Old standalone Rust tags do not. PR runs only build and test.
 2. In your Koyeb service under **Source → Docker → Image path**, paste that tag. Select a GHCR pull credential if the package is private. Leave command and entrypoint overrides unset; the image starts `python3 bot.py`.
 3. Keep the existing environment variables that `info.py` reads, including `BOT_TOKEN`, `API_ID`, `API_HASH`, `ADMINS`, and your database configuration. Variables placed in Python source are not injected as Koyeb environment variables, but values that `info.py` resolves are the values the hybrid bot uses. Set credentials in Koyeb rather than committing them. You no longer need `RUST_STAGING` or `GRAMMERS_SESSION_B64`; neither is used. Use one bot token in one running service, and do not leave the old standalone Rust instance running against it.

@@ -98,7 +98,8 @@ leave - Make bot leave a chat
 disable - Disable a chat
 enable - Enable a disabled chat
 deletefiles - Bulk delete indexed files
-dedup - Preview exact cross-database duplicates (bot admin)
+dedup - Clean exact duplicates or review possible matches (bot admin)
+mongo - Distribute MongoDB catalog files to channels (bot admin)
 deleteall - Delete all indexed files
 users - List bot users
 chats - List connected chats/groups
@@ -125,6 +126,12 @@ admin - used to manage fsub and movie updates (admin)
 Note: Commands are automatically synced to Telegram (BotFather menu) when the bot starts.
 ```
 
+## Response performance
+
+Search results and spelling suggestions expire in the background, so their deletion timers do not hold Telegram handler workers for minutes. PostgreSQL manual-filter reads run off the event loop, keeping other requests responsive while the database is slow. The catalog also caches recent searches and shares identical concurrent reads.
+
+These changes reduce avoidable waiting, but cannot exceed a hosting plan's CPU or memory limits. Speed still depends on Telegram, database latency and catalog size; optional IMDb lookups can add network delay. For a small instance, use a nearby database, turn off IMDb/spell check in group settings if unnecessary, and use the [indexed MongoDB search guide](database/README.md) where supported. Benchmark with your own traffic before changing host size or settings.
+
 ## Global filters
 
 Only bot admins listed in `ADMINS` can manage global filters, from the bot's private chat or a group. No `/connect` is required. Once saved, anyone who can use the bot in that chat can trigger the rule by typing the matching words.
@@ -148,12 +155,60 @@ Set `RANDOM_FSUB=true` and restart to opt in. It defaults to `false`, so the exi
 | `/randomfsub remove -1009876543210` | Remove the channel from rotation without erasing its previous count. |
 | `/randomfsub status` | Show fixed settings and counts, limits, and status for each rotating channel. |
 
+Give the bot admin access and permission to invite users in every rotating channel. The bot creates a **join-request link** even for a public rotating channel. When someone taps a catalog file, the prompt lists any required fixed channels first and at most one rotating channel. After the user sends the request, **Try Again** can unlock the file without waiting for approval. The next different file can ask for another channel they have not completed. Once the user has exhausted the active pool, only the fixed requirement applies. A retry of the most recently unlocked file does not advance rotation.
+
+Counts include distinct users who requested through the bot's rotating link after being assigned that channel. Already-joined members can pass that channel without increasing its count. At the limit, the channel is automatically retired from new assignments; the bot does **not** remove the channel, revoke its invite link, or kick users. Existing approvals are not required for a rotating request to qualify. Fixed channel checks keep the legacy membership/request rules. PM and inline catalog browsing remain available; in this mode, inline results open the file in the bot so they go through the same gate. Standalone batch/store links retain the fixed check only.
+
+Settings, request counts, and progress survive a restart in MongoDB or PostgreSQL. Run **one live bot instance per token** to keep quota checks serialized. Set `RANDOM_FSUB=false` and restart to return to the old behavior without discarding the saved rotation settings.
+
+## Catalog maintenance (bot admins)
+
+### Exact duplicate cleanup
+
+In the bot's private chat, `/dedup` scans exact file IDs across configured MongoDB media databases and shows a read-only preview. **Delete exact duplicates** confirms cleanup across the entire remaining catalog, not just the capped preview. The bot keeps the routed shard's copy when available, otherwise one existing copy. It checks shard identities and verifies the keeper before each small delete batch. It deletes **catalog records only**, never Telegram posts. **Status** shows scanned records, duplicate IDs/copies found, deleted and skipped counts, state and elapsed time; **Stop** stops between batches. The preview expires after 10 minutes. Status is per run and is lost on restart. If interrupted, run `/dedup` again; already removed records stay removed.
+
+This only deletes matching IDs across distinct MongoDB collections. Single collections and PostgreSQL already enforce unique IDs. Different IDs are never auto-deleted, even for identical names and sizes. A scan is not a snapshot: new concurrent imports might need a later scan. Back up first, avoid external deletions/imports during cleanup, and use one bot instance. The bot needs permission to list collection metadata and read/delete on each shard. Indexed, bounded batches and deliberate pauses reduce load, but scanning millions of IDs still consumes database I/O and may slow normal searches. Use quiet hours and monitor your database and host.
+
+### Review possible matches (read-only)
+
+`/dedup review` looks for different IDs with exactly the same stored filename **and** byte size (within or across MongoDB shards). These are suggestions, not proof: filenames and sizes may collide, and there is no content comparison or deletion. Each page scans at most 100,000 sorted records or reports 20 candidate groups. Use `/dedup review next` to continue until no continuation is offered; `/dedup review` starts over. Progress is held in memory and is lost on restart, and concurrent catalog changes mean this is not a snapshot. Long groups show up to three IDs and a lower-bound count. Status and Stop work here too.
+
+The review requires an existing simple-collation compound index on `file_name`, `file_size`, `_id`, in that order, on **every** media collection. It refuses to run rather than launch a large unindexed sort. An administrator can create it separately, on each database (replace `YOUR_COLLECTION` with `COLLECTION_NAME`):
+
+```javascript
+db.getCollection("YOUR_COLLECTION").createIndex(
+  { file_name: 1, file_size: 1, _id: 1 },
+  { collation: { locale: "simple" } }
+)
+```
+
+Building an index on a large catalog can consume significant database storage, CPU and I/O, and can affect live searches; check provider limits and schedule it separately. The bot does not create this index automatically. Review currently supports MongoDB, not PostgreSQL.
+
+### Distribute catalog files with /mongo
+
+Send this in the bot's private chat as a bot admin:
+
+```text
+/mongo -1001234567890:100 -1009876543210:50 --limit 150
+```
+
+The bot previews the targets before sending; only the requesting admin can confirm, check **Status**, or **Stop**. Files are read in indexed ID order, deduplicated across shards by exact ID, and assigned round-robin: first to channel 1, second to channel 2, and so on. The optional `:100` limits **successful posts to that channel**; when full it is skipped. `--limit 150` limits total **file attempts**, including failures, across channels. Omit either for no such limit. Use 1–10 distinct numeric `-100...` channel/group IDs. The bot must already be a member with permission to post. The bot sends the stored Telegram file ID and uses its stored filename as a plain-text caption; it does not download files or remove existing posts. Test with a small limit first. Invalid/expired file IDs and permission errors count as failures; after five consecutive failures the job stops. Telegram FloodWaits are honored.
+
+The job reads small indexed pages and sends at most one file about every 1.2 seconds, with extra waits imposed by Telegram. It saves a checkpoint in the primary MongoDB `mongo_send_jobs` collection after each attempt. If the bot restarts (including its daily restart), an admin must use `/mongo resume` and confirm to continue, or `/mongo discard` to abandon the checkpoint before starting a new job. Previously sent posts are not removed. A crash after Telegram accepts a post but before the checkpoint is saved can repost that last file on resume; exactly-once delivery is not guaranteed. Deleting/replacing a configured collection blocks resume. The checkpoint is not a catalog snapshot: changes to IDs before the saved position are not picked up. The bot needs read/write permission for this collection. Run only one bot instance per token and avoid external edits to checkpoints.
+
+Both jobs run in the background with bounded memory, but they still share network, database and Telegram limits with searches; **zero lag cannot be guaranteed** on a small instance. Two and a half million files would take at least about 35 days at the default send rate even without FloodWaits or restarts. On Koyeb, plan for daily manual resumes and provider runtime limits, and use a small test job first.
 
 ## Deploy Shobana Filter Bot
 
 This is **one Telegram bot**. The root [`Dockerfile`](Dockerfile) includes Python and its Rust search worker. Docker is the easiest option because it installs both for you. Only run **one live instance per bot token**, including any copy running on your computer. Use a separate BotFather bot for testing while your main bot is live.
 
 **Choose where to run it:** [Local Docker](#local-docker-windows-macos-or-linux) · [Local without Docker](#local-without-docker) · [Linux VPS](#linux-vps-or-home-server) · [Koyeb](#koyeb) · [Railway](#railway) · [Render](#render) · [Fly.io](#flyio) · [Heroku](#heroku) · [Other Docker hosts](#other-docker-hosts)
+
+### Deploy without GitHub Actions
+
+You do **not** need GitHub Actions, workflow minutes, or a GHCR image to run the bot. Build the included Dockerfile on your computer/VPS with Docker Compose, or have a hosting provider build it from the repository. The build uses the host's resources and provider limits, not GitHub Actions minutes. See [Local Docker](#local-docker-windows-macos-or-linux), [Linux VPS](#linux-vps-or-home-server), or [Koyeb](#koyeb) below. Downloading or cloning the repository itself does not run a workflow.
+
+Existing workflows can still run on pushes, pull requests, schedules, and issues. To stop them consuming Actions minutes, disable Actions in your repository's **Settings → Actions → General**, or disable individual workflows in the **Actions** tab. This is a repository setting; deploying by another method does not disable workflows automatically. Disabling Actions also stops the existing CI, security checks, and GHCR publishing; previously published images will not update. Re-enable the workflows if you want those features later.
 
 ### 1. Get your Telegram settings
 
@@ -196,6 +251,19 @@ Copy [`.env.example`](.env.example) to `.env` using `cp .env.example .env` on ma
 
    The initial build can take several minutes. Leave this terminal open. To check health, open `http://127.0.0.1:8000/healthz` in your browser; expect `{"ok": true}`. Then send `/start` to the bot in **Telegram**. The local URL is a health check, not a browser chat interface.
 3. Stop the container with `Ctrl+C` or `docker stop shobana-bot` from another terminal. Use `docker start -a shobana-bot` to run the same container again. After editing `.env` or rebuilding the image, stop and remove the old container before rerunning `docker run`; an existing container does not pick up new settings.
+
+#### Docker Compose (local or VPS)
+
+With Docker Compose installed and `.env` configured as above, run from the repository root:
+
+```sh
+docker compose up -d --build
+docker compose logs -f worker
+```
+
+Compose passes **all** settings from `.env` to the bot, including `POSTGRES_URI` and optional settings. It restarts the container unless stopped, and binds the health endpoint only to the host's loopback address. Check `http://127.0.0.1:8000/healthz` on that machine (use the value of `PORT` if changed). Compose interprets `$` in unquoted and double-quoted `.env` values; use single quotes around values containing `$` (such as database passwords) or escape `$` as `$$`. Percent-encode special characters in database URLs as described above. Keep `.env` private.
+
+For an update, pull or download the desired version, then run `docker compose up -d --build` again. This recreates the container with current settings. `docker compose down` stops it; it does not delete your external database. Do not run this container simultaneously with another copy using the same bot token.
 
 ### Local without Docker
 
@@ -240,9 +308,16 @@ Use **one replica** on a plan that keeps the process running and permits outboun
 
 #### Koyeb
 
-1. On this repo's **Actions** tab, open the latest successful **Build and deploy Shobana hybrid** run for `Test`. Copy the tag in **GHCR image published**. The name ends in `-rust`, but tags from this workflow contain both Python and Rust. Pull request runs do not publish an image.
-2. Create a **Web Service**, select **Docker** as the source, and paste the tag into **Image path**. Attach a registry credential if the package is private. Leave command and entrypoint overrides empty.
-3. Add your environment variables. Configure HTTP port `8000` and path `/healthz` as the HTTP health check, then deploy. For optional GitHub Actions auto-deploy, see the [hybrid runbook](rust-bot/README.md#deploy-the-combined-image-on-koyeb).
+**No GitHub Actions:** Create a Koyeb Web Service using your GitHub repository as the source, select the desired branch (for example `Test`), and configure a Dockerfile build from the repository root (`Dockerfile`). Koyeb builds the image itself; connecting a GitHub repository is not the same as running a GitHub Actions workflow. Add your settings as environment variables, leave command and entrypoint overrides empty, configure HTTP port `8000` and health check path `/healthz`, and deploy. Check Koyeb's logs and ensure only one bot instance is running. Provider build limits and charges may apply.
+
+Alternatively, if you cannot connect a Git repository, build and push the image yourself to a container registry, then create a Koyeb service with **Docker** as its source. For example, after creating a Docker Hub repository and logging in with `docker login`, replace `YOUR_DOCKERHUB_USER` with your username:
+
+```sh
+docker build --platform linux/amd64 -t YOUR_DOCKERHUB_USER/shobana-bot:latest .
+docker push YOUR_DOCKERHUB_USER/shobana-bot:latest
+```
+
+Use `YOUR_DOCKERHUB_USER/shobana-bot:latest` as the Koyeb image path; configure a registry pull credential if it is private. Rebuild and push after changes, then redeploy the service so it pulls the updated image. Never put bot credentials in the image or registry; set them in Koyeb. An existing GHCR image remains usable, but will not receive updates when its publishing workflow is disabled. See the [hybrid runbook](rust-bot/README.md#deploy-the-combined-image-on-koyeb) for optional Actions-based deployment.
 
 #### Railway
 

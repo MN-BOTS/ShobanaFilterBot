@@ -134,14 +134,18 @@ async def imdb_search(client, message):
 
     k = await message.reply('Searching ImDB')
     _, title = message.text.split(None, 1)
-    data = await search_imdb_async(title, page=1)
+    try:
+        data = await search_imdb_async(title, page=1)
+    except Exception as e:
+        logger.exception(e)
+        return await k.edit("IMDb is not reachable right now, try again later.")
     movies = data.get("results")
     if not movies:
         return await k.edit("No results Found")
 
     btn = [[InlineKeyboardButton(
         text=f"{movie.get('Title') or movie.get('title')} - {movie.get('Year') or movie.get('year')}",
-        callback_data=f"imdb#{movie.get('imdbID')}",
+        callback_data=f"imdb#{movie.get('imdbID')}#{movie.get('Type', 'movie')}",
     )] for movie in movies]
 
     nav = []
@@ -157,7 +161,12 @@ async def imdb_search(client, message):
 async def imdb_page_callback(bot: Client, quer_y: CallbackQuery):
     _, title, page = quer_y.data.split('#', 2)
     page = int(page)
-    data = await search_imdb_async(title, page=page)
+    try:
+        data = await search_imdb_async(title, page=page)
+    except Exception as e:
+        logger.exception(e)
+        await quer_y.answer("IMDb is not reachable right now, try again later.", show_alert=True)
+        return
     movies = data.get("results")
     if not movies:
         await quer_y.answer("No more results", show_alert=True)
@@ -165,7 +174,7 @@ async def imdb_page_callback(bot: Client, quer_y: CallbackQuery):
 
     btn = [[InlineKeyboardButton(
         text=f"{movie.get('Title') or movie.get('title')} - {movie.get('Year') or movie.get('year')}",
-        callback_data=f"imdb#{movie.get('imdbID')}",
+        callback_data=f"imdb#{movie.get('imdbID')}#{movie.get('Type', 'movie')}",
     )] for movie in movies]
 
     nav = []
@@ -181,8 +190,17 @@ async def imdb_page_callback(bot: Client, quer_y: CallbackQuery):
 
 @Client.on_callback_query(filters.regex('^imdb'))
 async def imdb_callback(bot: Client, quer_y: CallbackQuery):
-    i, movie = quer_y.data.split('#')
-    imdb = await get_poster(query=movie, id=True)
+    parts = quer_y.data.split('#')
+    movie = parts[1] if len(parts) > 1 else ''
+    kind_hint = parts[2] if len(parts) > 2 else None
+    try:
+        imdb = await get_poster(query=movie, id=True, kind=kind_hint)
+    except Exception as e:
+        logger.exception(e)
+        imdb = None
+    if not imdb:
+        await quer_y.answer("No results found for this title", show_alert=True)
+        return
     btn = [
             [
                 InlineKeyboardButton(
@@ -193,37 +211,40 @@ async def imdb_callback(bot: Client, quer_y: CallbackQuery):
         ]
     message = quer_y.message.reply_to_message or quer_y.message
     if imdb:
-        caption = IMDB_TEMPLATE.format(
-            query = imdb['title'],
-            title = imdb['title'],
-            votes = imdb['votes'],
-            aka = imdb["aka"],
-            seasons = imdb["seasons"],
-            box_office = imdb['box_office'],
-            localized_title = imdb['localized_title'],
-            kind = imdb['kind'],
-            imdb_id = imdb["imdb_id"],
-            cast = imdb["cast"],
-            runtime = imdb["runtime"],
-            countries = imdb["countries"],
-            certificates = imdb["certificates"],
-            languages = imdb["languages"],
-            director = imdb["director"],
-            writer = imdb["writer"],
-            producer = imdb["producer"],
-            composer = imdb["composer"],
-            cinematographer = imdb["cinematographer"],
-            music_team = imdb["music_team"],
-            distributors = imdb["distributors"],
-            release_date = imdb['release_date'],
-            year = imdb['year'],
-            genres = imdb['genres'],
-            poster = imdb['poster'],
-            plot = imdb['plot'],
-            rating = imdb['rating'],
-            url = imdb['url'],
-            **locals()
-        )
+        # IMDB_TEMPLATE may reference any field, so expose the locals as well.
+        # Explicit fields win on merge: **locals() used to collide with them
+        # (e.g. a local named ``kind``) and took the whole handler down.
+        template_fields = {
+            'query': imdb['title'],
+            'title': imdb['title'],
+            'votes': imdb['votes'],
+            'aka': imdb['aka'],
+            'seasons': imdb['seasons'],
+            'box_office': imdb['box_office'],
+            'localized_title': imdb['localized_title'],
+            'kind': imdb['kind'],
+            'imdb_id': imdb['imdb_id'],
+            'cast': imdb['cast'],
+            'runtime': imdb['runtime'],
+            'countries': imdb['countries'],
+            'certificates': imdb['certificates'],
+            'languages': imdb['languages'],
+            'director': imdb['director'],
+            'writer': imdb['writer'],
+            'producer': imdb['producer'],
+            'composer': imdb['composer'],
+            'cinematographer': imdb['cinematographer'],
+            'music_team': imdb['music_team'],
+            'distributors': imdb['distributors'],
+            'release_date': imdb['release_date'],
+            'year': imdb['year'],
+            'genres': imdb['genres'],
+            'poster': imdb['poster'],
+            'plot': imdb['plot'],
+            'rating': imdb['rating'],
+            'url': imdb['url'],
+        }
+        caption = IMDB_TEMPLATE.format(**{**locals(), **template_fields})
     else:
         caption = "No Results"
     if imdb.get('poster'):

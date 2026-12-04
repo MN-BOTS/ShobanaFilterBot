@@ -98,7 +98,7 @@ class BotStartupTest(unittest.TestCase):
                      patch.dict(pm_filter._PM_SEARCH_SETTINGS, settings, clear=False), \\
                      patch.object(pm_filter, 'get_settings', AsyncMock()) as group_settings, \\
                      patch.object(pm_filter, 'get_global_filters', AsyncMock(return_value=({}, ()))), \\
-                     patch.object(pm_filter, '_expire_pm_result', AsyncMock()), \\
+                     patch.object(pm_filter, '_expire_result', AsyncMock()), \\
                      patch.object(pm_filter, 'is_subscribed', AsyncMock(side_effect=[False, True])), \\
                      patch.object(pm_filter, 'create_invite_links', AsyncMock(return_value={1: 'https://t.me/updates'})), \\
                      patch.object(pm_filter, 'get_search_results', AsyncMock(return_value=([media], 10, 11, 0.001))) as search:
@@ -127,6 +127,72 @@ class BotStartupTest(unittest.TestCase):
                         await pm_filter.give_filter(None, pm_message)
                     assert pm_message.reply_text.await_args.kwargs['reply_markup'].inline_keyboard[0][0].url == pm_filter.PM_SEARCH_GROUP_LINK
                     assert search.await_count == 2
+
+                # Slow expiration must not occupy dispatcher workers or delay
+                # later searches, even when more than 50 are in flight.
+                release = asyncio.Event()
+                async def delayed_delete(result, delay):
+                    await release.wait()
+                    await result.delete()
+
+                results = []
+                async def send_result(*args, **kwargs):
+                    result = NS(delete=AsyncMock())
+                    results.append(result)
+                    return result
+
+                with patch.object(pm_filter, '_delete_later', delayed_delete), \\
+                     patch.object(pm_filter, 'get_settings', AsyncMock(return_value=settings)), \\
+                     patch.object(pm_filter, 'get_search_results', AsyncMock(return_value=([media], 10, 11, 0.001))), \\
+                     patch.object(pm_filter.temp, 'U_NAME', 'example_bot'):
+                    settings['imdb'] = False
+                    for number in range(60):
+                        incoming = NS(id=number + 100, chat=chat, from_user=user,
+                                      text='example', reply_text=AsyncMock(side_effect=send_result))
+                        await asyncio.wait_for(pm_filter.auto_filter(None, incoming), timeout=1)
+                    assert len(results) == 60
+                    assert all(not result.delete.await_count for result in results)
+                    assert len(pm_filter._BACKGROUND_TASKS) >= 60
+                    # An older expiry must not remove newer pagination state.
+                    reused = incoming
+                    await pm_filter.auto_filter(None, reused)
+                    release.set()
+                    await asyncio.gather(*tuple(pm_filter._BACKGROUND_TASKS))
+                    assert all(result.delete.await_count == 1 for result in results)
+                    assert f'{chat.id}-{reused.id}' not in pm_filter.BUTTONS
+
+                # Spell suggestions remain usable while their cleanup is pending,
+                # including when automatic deletion of the user's query is enabled.
+                release = asyncio.Event()
+                suggestion = NS(delete=AsyncMock())
+                incoming = NS(id=500, chat=chat, from_user=user, text='example',
+                              reply_text=AsyncMock(return_value=suggestion), delete=AsyncMock())
+                with patch.object(pm_filter, '_delete_later', delayed_delete), \\
+                     patch.object(pm_filter, 'DELETE_USER_SEARCH_MESSAGE', True), \\
+                     patch.object(pm_filter, 'manual_filters', AsyncMock()), \\
+                     patch.object(pm_filter, 'apply_global_filter', AsyncMock()), \\
+                     patch.object(pm_filter, 'get_settings', AsyncMock(return_value={**settings, 'spell_check': True})), \\
+                     patch.object(pm_filter, 'get_search_results', AsyncMock(return_value=([], '', 0, 0.1))), \\
+                     patch.object(pm_filter, 'get_poster', AsyncMock(return_value=[{'title': 'Example'}])):
+                    await asyncio.wait_for(pm_filter.give_filter(None, incoming), timeout=1)
+                    spell_key = (chat.id, incoming.id)
+                    assert pm_filter.SPELL_CHECK[spell_key] == ['Example']
+                    incoming.delete.assert_not_awaited()
+                    release.set()
+                    await asyncio.gather(*tuple(pm_filter._BACKGROUND_TASKS))
+                    incoming.delete.assert_awaited_once()
+                    suggestion.delete.assert_awaited_once()
+                    assert spell_key not in pm_filter.SPELL_CHECK
+
+                old, new = object(), object()
+                key = 'reused'
+                pm_filter.BUTTONS[key] = 'new search'
+                pm_filter._RESULT_TOKENS[key] = new
+                with patch.object(pm_filter, '_delete_later', AsyncMock()):
+                    await pm_filter._expire_result(NS(), key, old)
+                    assert pm_filter.BUTTONS[key] == 'new search'
+                    await pm_filter._expire_result(NS(), key, new)
+                    assert key not in pm_filter.BUTTONS
 
                 start_message = NS(chat=NS(type=enums.ChatType.PRIVATE), from_user=user,
                                    command=['start', expected_url.split('=')[1]], reply=AsyncMock())
@@ -257,6 +323,7 @@ class BotStartupTest(unittest.TestCase):
                 confirm = NS(data='dedup:apply:test-token', from_user=NS(id=55555, username=None),
                              message=message, answer=AsyncMock())
                 with patch.object(catalog_duplicates, '_pending', pending), \\
+                     patch.object(catalog_duplicates, '_job', catalog_duplicates.CleanupJob(actor.id, 'test-token', started=time.monotonic())), \\
                      patch.object(catalog_duplicates, '_apply', AsyncMock()) as apply:
                     await pm_filter.cb_handler(client, confirm)
                     apply.assert_not_called()

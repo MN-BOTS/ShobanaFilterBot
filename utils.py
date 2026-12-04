@@ -15,7 +15,7 @@ from typing import List, Optional
 from database.users_chats_db import db
 from bs4 import BeautifulSoup
 import requests
-from urllib.parse import quote_plus
+from imdb_client import best_match, search_titles, title_details
 
 #  @MrMNTG @MusammilN
 #please give credits https://github.com/MN-BOTS/ShobanaFilterBot
@@ -30,7 +30,6 @@ BTN_URL_REGEX = re.compile(
     r"(\[([^\[]+?)\]\((buttonurl|buttonalert):(?:/{0,2})(.+?)(:same)?\))"
 )
 
-IMDB_API_BASE = "https://mn-api-imdb.vercel.app/api/search"
 HTTP_TIMEOUT = 10
 
 BANNED = {}
@@ -162,28 +161,16 @@ async def create_invite_links(client, *, channels=None) -> dict:
 #please give credits https://github.com/MN-BOTS/ShobanaFilterBot
 
 
-def _get_json(url):
-    response = requests.get(url, timeout=HTTP_TIMEOUT)
-    response.raise_for_status()
-    return response.json()
-
-
 def search_imdb(query, page=1):
-    search_url = f"{IMDB_API_BASE}?q={quote_plus(query)}&page={page}"
-    data = _get_json(search_url)
-    return {
-        "results": data.get("Search") or [],
-        "page": int(data.get("page") or page),
-        "next_page": data.get("nextPage"),
-        "total_results": int(data.get("totalResults") or 0),
-    }
+    """Search IMDb through the ayyodb package (see ``imdb_client``)."""
+    return search_titles(query, page=page)
 
 
 async def search_imdb_async(query, page=1):
     return await asyncio.to_thread(search_imdb, query, page)
 
 
-async def get_poster(query, bulk=False, id=False, file=None):
+async def get_poster(query, bulk=False, id=False, file=None, kind=None):
     if not id:
         # https://t.me/GetTGLink/4183
         query = (query.strip()).lower()
@@ -211,16 +198,22 @@ async def get_poster(query, bulk=False, id=False, file=None):
         movie_list = [m for m in filtered if m.get("Type") in ["movie", "series", "tvseries"]] or filtered
         if bulk:
             return movie_list
-        movieid = movie_list[0].get("imdbID")
+        # Search results are ranked by the source's own relevance signal; pick the
+        # title that actually matches the request instead of trusting result #1.
+        movieid = (best_match(movie_list, title, year) or movie_list[0]).get("imdbID")
     else:
         movieid = query
 
-    details_url = f"{IMDB_API_BASE}?id={movieid}"
-    movie = await asyncio.to_thread(_get_json, details_url)
+    movie = await asyncio.to_thread(title_details, movieid)
 
     plot = movie.get("Plot") or ""
     if plot and len(plot) > 800:
         plot = plot[:800] + "..."
+
+    # ayyo-db's title detail has no Type, so fall back to the kind carried by the
+    # search button in the callback data (old buttons have none at all).
+    title_type = movie.get("Type")
+    kind_value = title_type if title_type not in (None, "N/A") else (kind or "movie")
 
     return {
         'title': movie.get('Title'),
@@ -229,7 +222,7 @@ async def get_poster(query, bulk=False, id=False, file=None):
         "seasons": "N/A",
         "box_office": "N/A",
         'localized_title': movie.get('Title'),
-        'kind': movie.get("Type", "movie"),
+        'kind': kind_value,
         "imdb_id": movie.get('imdbID'),
         "cast": movie.get("Stars", "N/A"),
         "runtime": movie.get("Runtime", "N/A"),

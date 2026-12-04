@@ -9,6 +9,10 @@ psutil==7.2.2
 pytz==2026.6
 requests==2.34.2
 
+# IMDb metadata (import name: ayyo_db). Not on PyPI — its own PEP 503 index.
+--extra-index-url https://ayyo-db-docs.pages.dev/simple/
+ayyo-db>=3.0.0
+
 # MongoDB (including mongodb+srv) and the PostgreSQL alternative
 motor==3.7.1
 pymongo==4.20.1

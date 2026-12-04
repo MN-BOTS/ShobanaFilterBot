@@ -4,6 +4,7 @@ import asyncio
 import re
 import ast
 import math
+from urllib.parse import quote_plus
 from pyrogram.errors.exceptions.bad_request_400 import MediaEmpty, PhotoInvalidDimensions, WebpageMediaEmpty
 from Script import script
 import pyrogram
@@ -34,6 +35,8 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.ERROR)
 
 BUTTONS = {}
+_RESULT_TOKENS = {}
+_BACKGROUND_TASKS = set()
 MONGO_DB_CAP_BYTES = 536870912
 MONGO_DB_COUNT = len([u for u in (DATABASE_URI, DATABASE_URI2, DATABASE_URI3, DATABASE_URI4, DATABASE_URI5) if u])
 SPELL_CHECK = {}
@@ -136,13 +139,20 @@ async def search_in_pm(client, message):
 async def give_filter(client, message):
     if message.chat.type == enums.ChatType.PRIVATE:
         await search_in_pm(client, message)
-        await _delete_user_search_message(message)
+        if DELETE_USER_SEARCH_MESSAGE and (message.chat.id, message.id) in SPELL_CHECK:
+            _run_in_background(_delete_later(message, 180))
+        else:
+            await _delete_user_search_message(message)
         return
 
     await manual_filters(client, message)
     await apply_global_filter(client, message)
     await auto_filter(client, message)
-    await _delete_user_search_message(message)
+    # A spelling suggestion needs the original message as its reply target.
+    if DELETE_USER_SEARCH_MESSAGE and (message.chat.id, message.id) in SPELL_CHECK:
+        _run_in_background(_delete_later(message, 180))
+    else:
+        await _delete_user_search_message(message)
 
 @Client.on_callback_query(filters.regex(r"^next"))
 async def next_page(bot, query):
@@ -255,12 +265,15 @@ async def advantage_spoll_choker(bot, query):
         await auto_filter(bot, query, result)
     else:
         result = await query.message.edit(script.MOV_NT_FND)
-        await asyncio.sleep(10)
-        await result.delete()
+        _run_in_background(_delete_later(result, 10))
 
 
 @Client.on_callback_query()
 async def cb_handler(client: Client, query: CallbackQuery):
+    if query.data.startswith('mongo:'):
+        from plugins.mongo_sender import handle_mongo_callback
+
+        return await handle_mongo_callback(client, query)
     if query.data.startswith('dedup:'):
         from plugins.catalog_duplicates import handle_duplicate_confirmation
 
@@ -818,15 +831,38 @@ async def cb_handler(client: Client, query: CallbackQuery):
             await query.message.edit_reply_markup(reply_markup)
     await query.answer('Piracy Is Crime')
 
-async def _expire_pm_result(message, key):
+def _run_in_background(coro):
+    # Keep strong references until cleanup finishes, and avoid occupying a
+    # Pyrogram dispatcher worker while a result remains visible.
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+
+
+async def _delete_later(message, delay):
     try:
-        await asyncio.sleep(300)
+        await asyncio.sleep(delay)
         await message.delete()
     except Exception:
-        logger.exception("Failed to delete private search result")
+        logger.exception("Failed to delete expired message")
+
+
+async def _expire_result(message, key, token):
+    try:
+        await _delete_later(message, 300)
     finally:
-        if key is not None:
+        # A newer search can reuse the same original message (spell check).
+        if key is not None and _RESULT_TOKENS.get(key) is token:
+            _RESULT_TOKENS.pop(key, None)
             BUTTONS.pop(key, None)
+
+
+async def _expire_spell_check(message, key, movies):
+    try:
+        await _delete_later(message, 180)
+    finally:
+        if SPELL_CHECK.get(key) is movies:
+            SPELL_CHECK.pop(key, None)
 
 
 async def auto_filter(client, msg, spoll=False):
@@ -943,11 +979,10 @@ async def auto_filter(client, msg, spoll=False):
 
         result_message = autodel
 
-    if message.chat.type == enums.ChatType.PRIVATE:
-        asyncio.create_task(_expire_pm_result(result_message, key))
-    else:
-        await asyncio.sleep(300)
-        await result_message.delete()
+    token = object()
+    if key is not None:
+        _RESULT_TOKENS[key] = token
+    _run_in_background(_expire_result(result_message, key, token))
 
     if spoll:
         await msg.message.delete()
@@ -965,7 +1000,9 @@ async def advantage_spell_chok(client, msg):
         movies = await get_poster(mv_rqst, bulk=True)
     except Exception as e:
         logger.exception(e)
-        reqst_gle = mv_rqst.replace(" ", "+")
+        # quote_plus percent-encodes unicode/emoji/newlines; Telegram rejects
+        # raw non-ASCII button URLs with BUTTON_URL_INVALID.
+        reqst_gle = quote_plus(mv_rqst)
         button = [[
                  InlineKeyboardButton('ENG', callback_data='esp'),
                  InlineKeyboardButton('MAL', callback_data='msp'),
@@ -980,12 +1017,13 @@ async def advantage_spell_chok(client, msg):
             reply_markup=InlineKeyboardMarkup(button),
             reply_to_message_id=msg.id
         )
-        await asyncio.sleep(45)
-        await k.delete()      
+        _run_in_background(_delete_later(k, 45))
         return
     movielist = []
     if not movies:
-        reqst_gle = mv_rqst.replace(" ", "+")
+        # quote_plus percent-encodes unicode/emoji/newlines; Telegram rejects
+        # raw non-ASCII button URLs with BUTTON_URL_INVALID.
+        reqst_gle = quote_plus(mv_rqst)
         button = [[
                  InlineKeyboardButton('ENG', callback_data='esp'),
                  InlineKeyboardButton('MAL', callback_data='msp'),
@@ -1000,8 +1038,7 @@ async def advantage_spell_chok(client, msg):
             reply_markup=InlineKeyboardMarkup(button),
             reply_to_message_id=msg.id
         )
-        await asyncio.sleep(60)
-        await k.delete()
+        _run_in_background(_delete_later(k, 60))
         return
     movielist = [movie.get('title') for movie in movies if movie.get('title')]
     if not movielist:
@@ -1024,11 +1061,7 @@ async def advantage_spell_chok(client, msg):
         reply_markup=InlineKeyboardMarkup(btn),
         reply_to_message_id=msg.id
     )
-    try:
-        await asyncio.sleep(180)
-        await spell_check_del.delete()
-    finally:
-        SPELL_CHECK.pop(key, None)
+    _run_in_background(_expire_spell_check(spell_check_del, key, movielist))
 
 
 

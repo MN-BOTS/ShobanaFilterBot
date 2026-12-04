@@ -47,6 +47,10 @@ async def find_filter(group_id, name):
             return None, None, None, None
         return file.get('reply'), file.get('btn'), file.get('alert'), file.get('file')
 
+    return await asyncio.to_thread(_sql_find_filter, group_id, name)
+
+
+def _sql_find_filter(group_id, name):
     with store.begin() as conn:
         row = conn.execute(text("SELECT reply_text, btn, alert, file_id FROM filters WHERE group_id=:g AND text_key=:t"), {"g": group_id, "t": name}).first()
         return (row[0], row[1], row[2], row[3]) if row else (None, None, None, None)
@@ -57,6 +61,10 @@ async def get_filters(group_id):
         mycol = mydb[str(group_id)]
         return [file['text'] async for file in mycol.find({}, {'_id': 0, 'text': 1})]
 
+    return await asyncio.to_thread(_sql_get_filters, group_id)
+
+
+def _sql_get_filters(group_id):
     with store.begin() as conn:
         return [r[0] for r in conn.execute(text("SELECT text_key FROM filters WHERE group_id=:g"), {"g": group_id}).fetchall()]
 

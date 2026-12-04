@@ -59,6 +59,7 @@ BOT_COMMANDS = [
     BotCommand("search", "Search from external sources"),
     BotCommand("deletefiles", "Bulk delete indexed files"),
     BotCommand("dedup", "Preview duplicate catalog cleanup (bot admin)"),
+    BotCommand("mongo", "Distribute catalog files to channels (bot admin)"),
     BotCommand("stats", "Show database statistics"),
     BotCommand("ping", "Check bot ping")
 ]
