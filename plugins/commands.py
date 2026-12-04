@@ -4,14 +4,15 @@ import random
 import asyncio
 from Script import script
 from pyrogram import Client, filters, enums
-from pyrogram.errors import ChatAdminRequired, FloodWait
+from pyrogram.errors import ChatAdminRequired, FloodWait, MessageNotModified
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-from database.ia_filterdb import Media, get_file_details, unpack_new_file_id
+from database.ia_filterdb import Media, get_file_details, normalize_file_id
 from database.users_chats_db import db
-from info import CHANNELS, ADMINS, LOG_CHANNEL, PICS, BATCH_FILE_CAPTION, CUSTOM_FILE_CAPTION, PROTECT_CONTENT, FILE_CHANNELS, FILE_CHANNEL_SENDING_MODE, FILE_AUTO_DELETE_SECONDS
+from info import CHANNELS, ADMINS, LOG_CHANNEL, PICS, BATCH_FILE_CAPTION, CUSTOM_FILE_CAPTION, PROTECT_CONTENT, FILE_CHANNELS, FILE_CHANNEL_SENDING_MODE, FILE_AUTO_DELETE_SECONDS, RANDOM_FSUB
 from utils import get_settings, get_size, is_subscribed, save_group_settings, temp, create_invite_links, get_chat_join_link
 from database.connections_mdb import active_connection
-from plugins.pm_filter import auto_filter
+from plugins.pm_filter import search_in_pm
+from plugins.random_fsub import file_requirements, retry_file_button
 import re
 import json
 from pyrogram.types import Message
@@ -131,6 +132,17 @@ async def send_file_to_user(client, user_id, file_id, protect_content_flag, file
             protect_content=protect_content_flag,
         )
 
+async def _rotating_prompt(client, user_id, file_id, protected, *, payload=None):
+    buttons = await file_requirements(client, user_id, file_id)
+    if buttons is None:
+        return None
+    buttons.append([retry_file_button(file_id, protected, payload)])
+    return InlineKeyboardMarkup(buttons)
+
+
+_ROTATING_PROMPT_TEXT = "Complete the required channel steps below, then tap Try Again."
+
+
 @Client.on_callback_query(filters.regex(r'^checksubp#') | filters.regex(r'^checksub#'))
 async def checksub_callback(client, callback_query):
     # Extract data from callback
@@ -143,8 +155,21 @@ async def checksub_callback(client, callback_query):
     files = await get_file_details(file_id)
     file_details = files[0] if files else None
     
-    # Check subscription status
-    if await is_subscribed(user_id, client):
+    # Keep the legacy retry gate unchanged unless rotating FSUB is enabled.
+    if RANDOM_FSUB:
+        if not file_details:
+            return await callback_query.answer('No such file exists.', show_alert=True)
+        prompt = await _rotating_prompt(client, user_id, file_id, protect_content_flag)
+        if prompt is not None:
+            try:
+                await callback_query.edit_message_text(_ROTATING_PROMPT_TEXT, reply_markup=prompt)
+            except MessageNotModified:
+                pass
+            return await callback_query.answer('Complete the remaining requirements.', show_alert=True)
+        subscribed = True
+    else:
+        subscribed = await is_subscribed(user_id, client)
+    if subscribed:
         try:
             # Use helper function to send file via channels with proper caption
             await send_file_to_user(
@@ -226,10 +251,14 @@ async def start(client, message):
         search = searches.replace('-', ' ').replace('_', ' ').strip()
         if search:
             message.text = search
-            await auto_filter(client, message)
+            await search_in_pm(client, message)
         return
 
-    if not await is_subscribed(message.from_user.id, client):
+    payload = message.command[1]
+    # For catalog links, evaluate both gates together so the initial prompt
+    # can show fixed channels first and the rotating request link second.
+    rotating_catalog = RANDOM_FSUB and payload not in ('subscribe', 'error', 'okay', 'help') and not payload.startswith(('BATCH-', 'DSTORE-'))
+    if not rotating_catalog and not await is_subscribed(message.from_user.id, client):
         links = await create_invite_links(client)
         btn = [[InlineKeyboardButton("🤖 Join Updates Channel", url=url)] for url in links.values()]
 
@@ -371,10 +400,17 @@ async def start(client, message):
 
     files_ = await get_file_details(file_id)           
     if not files_:
-        pre, file_id = ((base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))).decode("ascii")).split("_", 1)
         try:
-            protect_content_flag = True if pre == 'filep' else False
-            
+            decoded = base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)).decode("ascii")
+            pre, file_id = decoded.split("_", 1)
+        except ValueError:
+            return await message.reply('No such file exist.')
+        protect_content_flag = pre == 'filep'
+        if rotating_catalog:
+            prompt = await _rotating_prompt(client, message.from_user.id, file_id, protect_content_flag, payload=data)
+            if prompt is not None:
+                return await message.reply_text(_ROTATING_PROMPT_TEXT, reply_markup=prompt)
+        try:
             # Use helper function for consistent file sending
             await send_file_to_user(
                 client=client,
@@ -386,6 +422,10 @@ async def start(client, message):
         except:
             pass
         return await message.reply('No such file exist.')
+    if rotating_catalog:
+        prompt = await _rotating_prompt(client, message.from_user.id, file_id, pre == 'filep')
+        if prompt is not None:
+            return await message.reply_text(_ROTATING_PROMPT_TEXT, reply_markup=prompt)
     files = files_[0]
     title = files.file_name
     size=get_size(files.file_size)
@@ -512,7 +552,7 @@ async def delete(bot, message):
         await msg.edit('This is not supported file format')
         return
     
-    file_id, file_ref = unpack_new_file_id(media.file_id)
+    file_id = normalize_file_id(media.file_id)
 
     result = await Media.collection.delete_one({
         '_id': file_id,

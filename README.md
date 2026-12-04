@@ -34,39 +34,36 @@
 </div>
 
 
+[Jump to the deployment guide](#deploy-shobana-filter-bot)
+
 ## ✨ Features
 
 - ✅ Auto Filter  
-- ✅ Manual Filter  
+- ✅ Manual filters per group, plus bot-admin global filters that need no group connection.
 - ✅ IMDB Search and Info  
 - ✅ Admin Commands  
 - ✅ Broadcast Messages  
 - ✅ File Indexing  
-- ✅ Inline Search  
+- ✅ Inline Search
+- ✅ Private chat search: send a title directly to the bot. `AUTH_USERS` (if configured) and force-subscribe apply. Set `PM_SEARCH_ENABLED=false` to restore the group redirect configured by `PM_SEARCH_GROUP_LINK` and `PM_SEARCH_REDIRECT_TEXT`.
 - ✅ Random Pics Generator  
 - ✅ User and Chat Stats  
 - ✅ Ban, Unban, Enable, Disable Commands  
 - ✅ File Storage  
 - ✅ Auto-Approval for Requests  
-- ✅ Shortener Link Support (`/short`)  
-- ✅ Feedback System  
-- ✅ Font Styling (`/font`)  
-- ✅ User Promotion/Demotion  
-- ✅ Pin/Unpin Messages  
-- ✅ Image-to-Link Conversion
 - ✅ Auto Delete: Automatically removes user messages after processing, so you don't need a separate auto-delete bot
 - ✅ Auto Restart
-- ✅ Keep Alive Function: Prevents the bot from sleeping or shutting down unexpectedly on platforms like Koyeb, eliminating the need for external uptime services like UptimeRobot.
-- ✅ /movies and /series Commands: Instantly fetch and display the most recently added movies or series with these commands.
-- ✅ Hyperlink Mode: When enabled, search results are sent as clickable hyperlinks instead of using callback buttons for easier access.
+- ✅ Keep-alive requests to the configured `KEEP_ALIVE_URL`; hosting limits still apply.
+- ✅ `/movies` and `/series` commands list recently added titles.
+- ✅ Hyperlink Mode: When enabled, search results are shown as text links instead of file buttons.
 - ✅ Multiple Request FSub support: You can add multiple channels. Easily update the required channels with the /fsub command, e.g., /fsub (channel1 id) (channel2 id) (channel3 id).
 - ✅ Delete Files by Query: Use the /deletefiles <keyword> command to delete all files containing a specific word in their name. For example, /deletefiles predvd removes all files with 'predvd' in their filename.
 - ✅ Auto delete for files.
 - ✅ Channel file sending mode with multiple channel support.
 - ✅ Auto command sync: bot updates BotFather command menu at startup.
 - ✅ Auto update system: announce new movie/series uploads to update channels with admin controls (`/setupchat`, `/movieupdates`, `/getdlink`, `/sendupnow`, `/getlist`).
-- ✅ SQL database (postgrasql) support (Optional).
-- ✅ 5 MongoDb support (optional).
+- ✅ PostgreSQL support.
+- ✅ Up to five MongoDB media databases.
 
 
 
@@ -83,42 +80,16 @@ filter - Create manual filter
 add - Create manual filter (alias)
 filters - List filters
 viewfilters - List filters (alias)
+gfilter - Create or update a global filter (bot admin)
+gfilters - List global filters (bot admin)
+delgfilter - Delete one global filter (bot admin)
 del - Delete filter
 delall - Delete all filters
 imdb - Search movie/series info
 mnsearch - Search movie/series info (alias)
 id - Show user / chat ID
 info - Show user information
-bug - Send bug report / feedback
-bugs - Send bug report / feedback (alias)
-feedback - Send feedback (alias)
 search - Search from external sources
-paste - Create paste link
-pasty - Create paste link (alias)
-tgpaste - Create paste link (alias)
-short - Shorten URL
-tr - Translate replied text
-font - Style your text
-genpassword - Generate strong password
-genpw - Generate strong password (alias)
-tts - Text to speech
-carbon - Generate carbon image
-stickerid - Get sticker file ID
-json - Show message JSON
-js - Show message JSON (alias)
-showjson - Show message JSON (alias)
-img - Upload image and get link
-cup - Upload image and get link (alias)
-telegraph - Upload image and get link (alias)
-share - Share text as link
-share_text - Share text as link (alias)
-sharetext - Share text as link (alias)
-echo - Repeat the text
-pin - Pin replied message
-unpin - Unpin a message
-unpin_all - Unpin all messages
-promote - Promote a user in group
-demote - Demote a user in group
 stats - Show bot database statistics
 invite - Generate group invite link
 ban - Ban user from using the bot
@@ -127,6 +98,7 @@ leave - Make bot leave a chat
 disable - Disable a chat
 enable - Enable a disabled chat
 deletefiles - Bulk delete indexed files
+dedup - Preview exact cross-database duplicates (bot admin)
 deleteall - Delete all indexed files
 users - List bot users
 chats - List connected chats/groups
@@ -136,6 +108,7 @@ grpbroadcast - Broadcast message to groups
 logs - Get recent bot logs
 delete - Delete one indexed file
 fsub - Update force-subscribe channels
+randomfsub - Manage rotating force-subscribe (bot admin)
 restart - Restart the bot
 ping - Check bot ping
 usage - Show resource usage
@@ -152,143 +125,174 @@ admin - used to manage fsub and movie updates (admin)
 Note: Commands are automatically synced to Telegram (BotFather menu) when the bot starts.
 ```
 
-## 🔧 Variables
+## Global filters
 
-### Required
-- `BOT_TOKEN`: Obtain via [@BotFather](https://telegram.dog/BotFather).  
-- `API_ID`: Get this from [Telegram Apps](https://my.telegram.org/apps).  
-- `API_HASH`: Also from [Telegram Apps](https://my.telegram.org/apps).  
-- `CHANNELS`: Telegram channel/group usernames or IDs (space-separated).  
-- `ADMINS`: Admin usernames or IDs (space-separated).  
-- `DATABASE_URI`: Primary MongoDB URI (first priority if set).  
-- `DATABASE_NAME`: Primary MongoDB database name.  
-- `DATABASE_URI2`..`DATABASE_URI5`: Optional extra MongoDB URIs (up to 5 total) for sharded media indexing/search.  
-- `DATABASE_NAME2`..`DATABASE_NAME5`: Optional database names for those extra MongoDB URIs (defaults to `DATABASE_NAME`).  
-- `POSTGRES_URI`: PostgreSQL connection URI used when `DATABASE_URI` is not set.  
-- `LOG_CHANNEL`: Telegram channel for activity logs.  
+Only bot admins listed in `ADMINS` can manage global filters, from the bot's private chat or a group. No `/connect` is required. Once saved, anyone who can use the bot in that chat can trigger the rule by typing the matching words.
 
-### Database priority order
-1. `DATABASE_URI` (MongoDB)
-2. `POSTGRES_URI` (PostgreSQL SQL backend)
+- `/gfilter help Ask a team member for access.` — create or update a text reply.
+- `/gfilter "movie night" Check our pinned message.` — use quotes for a multi-word trigger.
+- Reply to a text or supported media message with `/gfilter trailer` to save it as the reply. Global filters also support the same `[label](buttonurl:URL)` and `[label](buttonalert:Text)` syntax as manual filters.
+- `/gfilters` lists the triggers. `/delgfilter "movie night"` removes one.
 
-### Optional
-- `PICS`: Telegraph links for images in start message (space-separated).  
-- `FILE_STORE_CHANNEL`: Channels for file storage (space-separated).  
-- `POSTGRES_STORAGE_LIMIT_BYTES`: Optional PostgreSQL quota for accurate `/stats` free storage in SQL mode (supports formats like `1073741824`, `1024MB`, `1GB`).  
-- Refer to [info.py](https://github.com/mn-bots/ShobanaFilterBot/blob/main/info.py) for more details.
 
----
 
-## 🚀 Deployment (Beginner Friendly Full Guide)
+## Optional: rotating force-subscribe
 
-This guide supports MongoDB or PostgreSQL:
-1. **MongoDB** (`DATABASE_URI`) with optional media shards (`DATABASE_URI2`..`DATABASE_URI5`)
-2. **PostgreSQL** (`POSTGRES_URI`) when MongoDB is not set.
+Set `RANDOM_FSUB=true` and restart to opt in. It defaults to `false`, so the existing `/fsub` behavior stays unchanged unless you turn it on. Manage rotation from the bot's private chat as a bot admin:
 
----
+| Command | Purpose |
+| --- | --- |
+| `/randomfsub fixed -1001234567890` | Set the fixed channel. `/randomfsub fixed legacy` uses the existing `/fsub` channels instead. |
+| `/randomfsub add -1009876543210 10k` | Add a rotating channel with a 10,000-request limit. Add more channels for the rotation to continue across different files. |
+| `/randomfsub limit -1009876543210 15000` | Change the limit without resetting the count. Raising it above the count reopens a retired channel. |
+| `/randomfsub remove -1009876543210` | Remove the channel from rotation without erasing its previous count. |
+| `/randomfsub status` | Show fixed settings and counts, limits, and status for each rotating channel. |
 
-### 1) Minimum environment variables
 
-```env
-BOT_TOKEN=123456:ABC...
-API_ID=1234567
-API_HASH=xxxxxxxxxxxxxxxxxxxxxxxxxx
-ADMINS=123456789
-CHANNELS=-1001234567890
-LOG_CHANNEL=-1001234567890
+## Deploy Shobana Filter Bot
+
+This is **one Telegram bot**. The root [`Dockerfile`](Dockerfile) includes Python and its Rust search worker. Docker is the easiest option because it installs both for you. Only run **one live instance per bot token**, including any copy running on your computer. Use a separate BotFather bot for testing while your main bot is live.
+
+**Choose where to run it:** [Local Docker](#local-docker-windows-macos-or-linux) · [Local without Docker](#local-without-docker) · [Linux VPS](#linux-vps-or-home-server) · [Koyeb](#koyeb) · [Railway](#railway) · [Render](#render) · [Fly.io](#flyio) · [Heroku](#heroku) · [Other Docker hosts](#other-docker-hosts)
+
+### 1. Get your Telegram settings
+
+1. Open [@BotFather](https://t.me/BotFather) in Telegram, run `/newbot`, and save the bot token. Get `API_ID` and `API_HASH` from [my.telegram.org/apps](https://my.telegram.org/apps). These are separate from the bot token.
+2. Set `ADMINS` to your **numeric Telegram user ID**. For multiple admins, separate IDs with spaces.
+3. Set `CHANNELS` to the numeric ID(s) of your source channels, separated by spaces, and add the bot as an admin there. Set `LOG_CHANNEL` to a channel where the bot can post; it sends startup messages there. You can use the same test channel for both while setting up. For a private channel message link like `https://t.me/c/1234567890/42`, the channel ID is `-1001234567890`. Don't paste invite links into these fields.
+4. Start with `FILE_CHANNEL_SENDING_MODE=false` to deliver files in the bot chat. If you later turn that mode on, set `FILE_CHANNELS` to your own destination channel IDs and grant the bot permission to post and delete messages there.
+
+### 2. Choose one database
+
+| Backend | Setup |
+| --- | --- |
+| **MongoDB Atlas** | Create a cluster and a database user. In **Network Access**, allow the IP of the machine or service running the bot. Under **Connect → Drivers**, copy the connection URI, replace the password placeholder, and set `DATABASE_URI`. Give the database user read/write access to the database named by `DATABASE_NAME` (for example, `shobana_bot`). |
+| **PostgreSQL** | Create or provision a database and copy its connection URL. Use `postgresql+psycopg2://USER:PASSWORD@HOST:5432/DB_NAME`, keeping any TLS options your provider requires (for example, `?sslmode=require`). Set `POSTGRES_URI` and leave `DATABASE_URI` empty or unset. The bot creates its tables, so the account must be allowed to create tables in the target schema. |
+
+Percent-encode special characters in a database password when putting it in a URI. MongoDB takes precedence if both URIs are set; PostgreSQL is **not** a backup used automatically. Start with one MongoDB database. The [MongoDB guide](database/README.md) covers extra media shards, stored data, and optional indexed search.
+
+For an existing local database with a **native** bot run, you can use `127.0.0.1` as the database host. Inside Docker, `127.0.0.1` means the bot container itself, not your computer. If the DB is in another container on the same Docker network, use that container's service name. A managed database is the simplest option if you're new to Docker networking.
+
+### 3. Save the settings safely
+
+For local or VPS use, install [Git](https://git-scm.com/downloads) and run:
+
+```sh
+git clone --branch Test https://github.com/MNTGXO/Shobanafilterbot-v2.git
+cd Shobanafilterbot-v2
 ```
 
-Then choose one DB method below.
+Copy [`.env.example`](.env.example) to `.env` using `cp .env.example .env` on macOS/Linux or `Copy-Item .env.example .env` in PowerShell. Open `.env` in a text editor and replace the example values. For Docker compatibility, use plain `NAME=value` lines (without `export` or surrounding quotes). Do not publish your `.env`, session files, or database connection URLs. On a hosting dashboard, enter the same names and values in **Environment Variables** or **Secrets**; leave blank database fields unset.
 
----
+### Local Docker (Windows, macOS, or Linux)
 
-### 2) MongoDB connection (recommended for beginners)
+1. Install and start [Docker Desktop](https://docs.docker.com/desktop/) on Windows/macOS (use Linux containers), or install [Docker Engine](https://docs.docker.com/engine/install/) on Linux.
+2. From the cloned repository with `.env` filled in, run:
 
-1. Create account: https://www.mongodb.com/cloud/atlas/register
-2. Create cluster.
-3. **Database Access** → create DB user.
-4. **Network Access** → allow your server IP.
-5. **Connect → Drivers** → copy URI.
-6. Set environment values:
+   ```sh
+   docker build -t shobana-bot .
+   docker run --name shobana-bot --env-file .env -p 127.0.0.1:8000:8000 shobana-bot
+   ```
 
-```env
-DATABASE_URI=mongodb+srv://<username>:<password>@cluster0.xxxxx.mongodb.net/?retryWrites=true&w=majority
-DATABASE_NAME=Cluster0
-COLLECTION_NAME=mn_files
+   The initial build can take several minutes. Leave this terminal open. To check health, open `http://127.0.0.1:8000/healthz` in your browser; expect `{"ok": true}`. Then send `/start` to the bot in **Telegram**. The local URL is a health check, not a browser chat interface.
+3. Stop the container with `Ctrl+C` or `docker stop shobana-bot` from another terminal. Use `docker start -a shobana-bot` to run the same container again. After editing `.env` or rebuilding the image, stop and remove the old container before rerunning `docker run`; an existing container does not pick up new settings.
+
+### Local without Docker
+
+Install [Python 3.11](https://www.python.org/downloads/) and Git. From the cloned repository with `.env` filled in:
+
+**macOS/Linux**
+
+```sh
+python3.11 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt "python-dotenv[cli]"
+.venv/bin/python -m dotenv -f .env run -- .venv/bin/python bot.py
 ```
 
-Quick test:
-```python
-from pymongo import MongoClient
-uri = "mongodb+srv://<username>:<password>@cluster0.xxxxx.mongodb.net/?retryWrites=true&w=majority"
-client = MongoClient(uri, serverSelectionTimeoutMS=5000)
-print(client.admin.command("ping"))
+**Windows (PowerShell)**
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt "python-dotenv[cli]"
+.\.venv\Scripts\python.exe -m dotenv -f .env run -- .\.venv\Scripts\python.exe bot.py
 ```
 
----
+`python-dotenv` loads `.env` for these commands; `python bot.py` by itself does not. Using the example `PORT=8000`, verify `http://127.0.0.1:8000/healthz` and send `/start` in Telegram. The bot stops when the process exits or your computer sleeps. Native Python runs without Rust by default; to enable the worker, install Rust 1.88 or newer, run `cargo build --locked --release --manifest-path rust-bot/Cargo.toml`, and add `RUST_SEARCH_WORKER` with the absolute path to `rust-bot/target/release/shobana-rust` (`shobana-rust.exe` on Windows) to `.env`. If the native build or Python dependencies are unavailable on your system, use Docker or WSL2.
 
-### 3) PostgreSQL connection (exact format)
+### Linux VPS or home server
 
-You need:
-- host
-- port (`5432` usually)
-- database name
-- username
-- password
+Use this for a Linux machine from a provider such as Hetzner, DigitalOcean, Oracle Cloud, AWS EC2, Azure VM, or Google Compute Engine.
 
-URI format:
-```text
-postgresql+psycopg2://USERNAME:PASSWORD@HOST:5432/DATABASE_NAME
+1. SSH into the machine, install Git and Docker Engine, then clone the repo and fill in `.env` there. Use `chmod 600 .env` to restrict access. Authorize the **VPS's** outbound IP in your database firewall, not your laptop's.
+2. Build and run the bot in the background:
+
+   ```sh
+   docker build -t shobana-bot .
+   docker run -d --name shobana-bot --restart unless-stopped --env-file .env -p 127.0.0.1:8000:8000 shobana-bot
+   docker logs -f shobana-bot
+   ```
+
+   Run `curl http://127.0.0.1:8000/healthz` **on the VPS**. You don't need a public HTTP port or domain for Telegram. To update, `git pull`, rebuild the image, then `docker stop shobana-bot` and `docker rm shobana-bot` before starting it with the same `docker run` command. The remote database is not removed with the container.
+
+### Cloud hosting basics
+
+Use **one replica** on a plan that keeps the process running and permits outbound Telegram and database connections. Static hosting (including GitHub Pages) and short-lived serverless functions can't run this bot continuously. Free plans may sleep or block Telegram; a health check or keep-alive request does not override provider rules. For `KEEP_ALIVE_URL`, use **your own** service's health URL, not the sample project's URL. On Docker hosts, use the root `Dockerfile` or the published image and leave the image's start command in place.
+
+#### Koyeb
+
+1. On this repo's **Actions** tab, open the latest successful **Build and deploy Shobana hybrid** run for `Test`. Copy the tag in **GHCR image published**. The name ends in `-rust`, but tags from this workflow contain both Python and Rust. Pull request runs do not publish an image.
+2. Create a **Web Service**, select **Docker** as the source, and paste the tag into **Image path**. Attach a registry credential if the package is private. Leave command and entrypoint overrides empty.
+3. Add your environment variables. Configure HTTP port `8000` and path `/healthz` as the HTTP health check, then deploy. For optional GitHub Actions auto-deploy, see the [hybrid runbook](rust-bot/README.md#deploy-the-combined-image-on-koyeb).
+
+#### Railway
+
+1. Fork this repository to your GitHub account and make the `Test` branch available in the fork. In Railway, create a service from that GitHub repo and select `Test` in the source settings.
+2. Build from the root `Dockerfile`. Add the settings under **Variables**, including `PORT=8000`. Leave the start command unset.
+3. Set **Healthcheck Path** to `/healthz`. Optionally generate a public domain in **Networking** if you want to open the endpoint in a browser. Deploy and check the service logs.
+
+#### Render
+
+1. Create a **Web Service** from your GitHub fork. Select the `Test` branch and **Docker** runtime; leave the root directory at the repository root and use `./Dockerfile`.
+2. Add your environment variables, including `PORT=8000`. Set the health check path to `/healthz`. Use an always-on instance if the bot must reply continuously.
+3. Deploy, check the logs, and open `/healthz` on your Render service URL.
+
+#### Fly.io
+
+1. Install [flyctl](https://fly.io/docs/flyctl/install/), sign in, and run `fly launch --no-deploy` from the cloned repo. Choose an app name and region and keep the root Dockerfile.
+2. In the generated `fly.toml`, use `internal_port = 8000` under `[http_service]` and set `auto_stop_machines = "off"`. If you enable an HTTP check, use `/healthz`. Add your bot settings as Fly secrets (for example, `fly secrets import < .env` from Bash), then run `fly deploy`.
+3. Confirm only one Machine is running the bot (`fly scale count 1` if needed), then check `fly logs` and the app's `/healthz` URL.
+
+#### Heroku
+
+Use the container registry with a **web** process so Heroku can route HTTP health requests. Run the following from the repo with Docker running and the [Heroku CLI](https://devcenter.heroku.com/articles/heroku-cli) installed. Replace `YOUR_APP` with your actual app name in each command:
+
+```sh
+heroku login
+heroku create YOUR_APP --stack container
+heroku container:login
+docker build --platform linux/amd64 -t registry.heroku.com/YOUR_APP/web .
+docker push registry.heroku.com/YOUR_APP/web
 ```
 
-Example env:
-```env
-POSTGRES_URI=postgresql+psycopg2://bot_user:StrongPass@your-host:5432/shobana_bot
+In the app's **Settings → Config Vars**, add the bot and database settings **without setting `PORT`**; Heroku supplies it. Set `KEEP_ALIVE_URL` to your app's health URL instead of the local example. Then run:
+
+```sh
+heroku container:release web --app YOUR_APP
+heroku ps:scale web=1 --app YOUR_APP
+heroku logs --tail --app YOUR_APP
 ```
 
-Create DB/user manually:
-```sql
-CREATE DATABASE shobana_bot;
-CREATE USER bot_user WITH ENCRYPTED PASSWORD 'StrongPass';
-GRANT ALL PRIVILEGES ON DATABASE shobana_bot TO bot_user;
-```
+#### Other Docker hosts
 
-Quick test:
-```python
-from sqlalchemy import create_engine, text
-engine = create_engine("postgresql+psycopg2://bot_user:StrongPass@your-host:5432/shobana_bot")
-with engine.connect() as c:
-    print(c.execute(text("SELECT 1")).scalar())
-```
+On services such as Coolify, Dokploy, or DigitalOcean App Platform, create a Docker service from the root `Dockerfile`, or choose a registry image source and paste the published GHCR tag. The published image is **Linux/amd64**; on other architectures, build from source when supported. Set the secrets, keep the default command, use port `8000` unless the host assigns `PORT`, and configure an HTTP check at `/healthz` when available. Use one replica and disable scale-to-zero if you want the bot online continuously.
 
-Important:
-- Leave `DATABASE_URI` empty if using PostgreSQL.
-- Set `POSTGRES_STORAGE_LIMIT_BYTES` to your provider quota (examples: `1GB`, `1024MB`, or raw bytes) if you want `/stats` free storage to show DB quota-based remaining space.
-- Do not set MySQL/SQLite/Turso variables (not used in this repo now).
+### 4. Verify your setup
 
----
+1. Check the service logs and open `/healthz` on the service URL—or use the local address if you're running locally.
+2. Send `/start` to your bot. Post a test file you have permission to share in one of the configured source channels. Search for its title in the bot's private chat, then tap the file result to verify delivery. A new database has no catalog entries until you index files.
+3. If startup fails, check `BOT_TOKEN`, `API_ID`, `API_HASH`, and permission to post in `LOG_CHANNEL`. If you see a DB timeout or auth error, check the database URI, TLS settings, credentials, and the **runner's** outbound IP. If health checks fail, make sure the configured HTTP port matches `PORT` and look for startup errors before the web server opens. If you see a duplicate Telegram session error, stop other instances using the same bot token before restarting.
 
-### 4) Where to deploy
-
-- **Koyeb**: easiest for beginners
-- **Render**
-- **Railway**
-- **VPS** (advanced)
-
-For all platforms:
-1. Fork repo.
-2. Add env variables.
-3. Deploy.
-4. Verify bot with `/start`.
-
----
-
-### 5) Common errors
-
-1. `DATABASE_URI` set but Mongo auth fails → recheck DB username/password and network access.
-2. PostgreSQL connection refused → check host/port/firewall/SSL requirements.
-3. Invalid PostgreSQL URI → ensure it starts with `postgresql+psycopg2://`.
-4. Bot not responding in channels → make bot admin in channels listed in `CHANNELS`.
+See [`info.py`](info.py) for optional settings, such as `POSTGRES_STORAGE_LIMIT_BYTES` if you want `/stats` to reflect your PostgreSQL storage quota, and the [hybrid runbook](rust-bot/README.md) for worker diagnostics.
 
 ---
 
