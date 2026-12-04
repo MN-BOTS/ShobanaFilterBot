@@ -47,7 +47,8 @@ async def _ids(cursor):
         await asyncio.sleep(0)
 
 
-async def find_duplicates(collections, target_shard, *, max_copies=MAX_COPIES):
+async def find_duplicates(collections, target_shard, *, max_copies=MAX_COPIES,
+                          after=None, whole_groups=False, on_scan=None, on_match=None):
     """Merge the existing _id indexes without loading the catalog into RAM."""
     cursors = []
     groups = []
@@ -55,7 +56,7 @@ async def find_duplicates(collections, target_shard, *, max_copies=MAX_COPIES):
     try:
         for col in collections:
             cursors.append(col.find(
-                {'_id': {'$gt': ''}}, {'_id': 1}, sort=[('_id', ASCENDING)],
+                {'_id': {'$gt': after if after is not None else ''}}, {'_id': 1}, sort=[('_id', ASCENDING)],
                 hint='_id_', collation={'locale': 'simple'}, batch_size=_BATCH,
             ))
         streams = [_ids(cursor) for cursor in cursors]
@@ -71,13 +72,19 @@ async def find_duplicates(collections, target_shard, *, max_copies=MAX_COPIES):
                 shards.append(shard)
                 if (next_id := await anext(streams[shard], None)) is not None:
                     heapq.heappush(heads, (next_id, shard))
+            if on_scan:
+                await on_scan(len(shards))
             if len(shards) < 2:
                 continue
             target = target_shard(file_id)
             keep = target if target in shards else shards[0]
-            remove = tuple(shard for shard in shards if shard != keep)[:max_copies - copies]
+            remove = tuple(shard for shard in shards if shard != keep)
+            if not whole_groups:
+                remove = remove[:max_copies - copies]
             groups.append((file_id, keep, remove))
             copies += len(remove)
+            if on_match:
+                on_match(len(remove))
             if copies >= max_copies:
                 return DuplicatePlan(tuple(groups), copies, True)
         return DuplicatePlan(tuple(groups), copies, False)
@@ -85,7 +92,7 @@ async def find_duplicates(collections, target_shard, *, max_copies=MAX_COPIES):
         await asyncio.gather(*(cursor.close() for cursor in cursors), return_exceptions=True)
 
 
-async def delete_duplicates(collections, plan, expected_ids, *, on_delete):
+async def delete_duplicates(collections, plan, expected_ids, *, on_delete, on_batch=None):
     """Recheck collection identities and every keeper before targeted deletes."""
     current_ids = await collection_ids(collections)
     if current_ids != expected_ids:
@@ -109,6 +116,8 @@ async def delete_duplicates(collections, plan, expected_ids, *, on_delete):
             try:
                 result = await collections[shard].delete_many({'_id': {'$in': ids}}, collation={'locale': 'simple'})
                 deleted += result.deleted_count
+                if on_batch:
+                    on_batch(result.deleted_count)
             finally:
                 # Invalidate even if a write partially succeeds before an error.
                 on_delete()

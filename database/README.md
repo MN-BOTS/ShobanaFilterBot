@@ -11,6 +11,7 @@ With `DATABASE_URI` set, the primary database stores bot state and participates 
 | `groups` | Telegram chat ID/title, enable/disable status/reason, and per-group settings. | Primary |
 | `CONNECTION` | The groups a user has linked to their private chat with the bot and their currently selected group. | Primary |
 | Collection named for a group's ID | Manual filter trigger text, reply text, buttons, alert text, and optional Telegram file reference. | Primary |
+| `mongo_send_jobs` | Checkpoint for the admin `/mongo` distribution job: owner ID, destination IDs and limits, counters, last processed file ID, and collection identities. | Primary |
 | `global_filters` | Bot-admin rules shared across chats: trigger, reply text, buttons, alerts, and optional Telegram file ID. PostgreSQL stores these in the existing `filters` table under the reserved scope `group_id = 0`. | Primary |
 | `config` | Force-subscribe channel IDs, update channel IDs and on/off state, announcement deduplication keys, daily added titles, and the last daily summary marker. | Primary |
 | `invite_links`, `join_users` | Saved invite links by chat/purpose, and tracked join requests by user/chat (including the recorded name and update time). | Primary |

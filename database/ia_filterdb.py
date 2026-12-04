@@ -784,3 +784,8 @@ def duplicate_cleanup_catalog():
     if not USE_MONGO or len(_mongo_collections) < 2:
         return None
     return tuple(_mongo_collections), _target_shard, _SEARCH_CACHE.invalidate, _CATALOG_DELETE_LOCK
+
+
+def mongo_maintenance_collections():
+    """Return Mongo media shards without materializing catalog records."""
+    return tuple(_mongo_collections) if USE_MONGO else ()
