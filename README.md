@@ -126,24 +126,8 @@ admin - used to manage fsub and movie updates (admin)
 Note: Commands are automatically synced to Telegram (BotFather menu) when the bot starts.
 ```
 
-## Response performance
 
-Search results and spelling suggestions expire in the background, so their deletion timers do not hold Telegram handler workers for minutes. PostgreSQL manual-filter reads run off the event loop, keeping other requests responsive while the database is slow. The catalog also caches recent searches and shares identical concurrent reads.
-
-These changes reduce avoidable waiting, but cannot exceed a hosting plan's CPU or memory limits. Speed still depends on Telegram, database latency and catalog size; optional IMDb lookups can add network delay. For a small instance, use a nearby database, turn off IMDb/spell check in group settings if unnecessary, and use the [indexed MongoDB search guide](database/README.md) where supported. Benchmark with your own traffic before changing host size or settings.
-
-## Global filters
-
-Only bot admins listed in `ADMINS` can manage global filters, from the bot's private chat or a group. No `/connect` is required. Once saved, anyone who can use the bot in that chat can trigger the rule by typing the matching words.
-
-- `/gfilter help Ask a team member for access.` — create or update a text reply.
-- `/gfilter "movie night" Check our pinned message.` — use quotes for a multi-word trigger.
-- Reply to a text or supported media message with `/gfilter trailer` to save it as the reply. Global filters also support the same `[label](buttonurl:URL)` and `[label](buttonalert:Text)` syntax as manual filters.
-- `/gfilters` lists the triggers. `/delgfilter "movie night"` removes one.
-
-
-
-## Optional: rotating force-subscribe
+## Optional: Rotating force-subscribe
 
 Set `RANDOM_FSUB=true` and restart to opt in. It defaults to `false`, so the existing `/fsub` behavior stays unchanged unless you turn it on. Manage rotation from the bot's private chat as a bot admin:
 
@@ -155,48 +139,14 @@ Set `RANDOM_FSUB=true` and restart to opt in. It defaults to `false`, so the exi
 | `/randomfsub remove -1009876543210` | Remove the channel from rotation without erasing its previous count. |
 | `/randomfsub status` | Show fixed settings and counts, limits, and status for each rotating channel. |
 
-Give the bot admin access and permission to invite users in every rotating channel. The bot creates a **join-request link** even for a public rotating channel. When someone taps a catalog file, the prompt lists any required fixed channels first and at most one rotating channel. After the user sends the request, **Try Again** can unlock the file without waiting for approval. The next different file can ask for another channel they have not completed. Once the user has exhausted the active pool, only the fixed requirement applies. A retry of the most recently unlocked file does not advance rotation.
-
-Counts include distinct users who requested through the bot's rotating link after being assigned that channel. Already-joined members can pass that channel without increasing its count. At the limit, the channel is automatically retired from new assignments; the bot does **not** remove the channel, revoke its invite link, or kick users. Existing approvals are not required for a rotating request to qualify. Fixed channel checks keep the legacy membership/request rules. PM and inline catalog browsing remain available; in this mode, inline results open the file in the bot so they go through the same gate. Standalone batch/store links retain the fixed check only.
-
-Settings, request counts, and progress survive a restart in MongoDB or PostgreSQL. Run **one live bot instance per token** to keep quota checks serialized. Set `RANDOM_FSUB=false` and restart to return to the old behavior without discarding the saved rotation settings.
-
-## Catalog maintenance (bot admins)
-
-### Exact duplicate cleanup
-
-In the bot's private chat, `/dedup` scans exact file IDs across configured MongoDB media databases and shows a read-only preview. **Delete exact duplicates** confirms cleanup across the entire remaining catalog, not just the capped preview. The bot keeps the routed shard's copy when available, otherwise one existing copy. It checks shard identities and verifies the keeper before each small delete batch. It deletes **catalog records only**, never Telegram posts. **Status** shows scanned records, duplicate IDs/copies found, deleted and skipped counts, state and elapsed time; **Stop** stops between batches. The preview expires after 10 minutes. Status is per run and is lost on restart. If interrupted, run `/dedup` again; already removed records stay removed.
-
-This only deletes matching IDs across distinct MongoDB collections. Single collections and PostgreSQL already enforce unique IDs. Different IDs are never auto-deleted, even for identical names and sizes. A scan is not a snapshot: new concurrent imports might need a later scan. Back up first, avoid external deletions/imports during cleanup, and use one bot instance. The bot needs permission to list collection metadata and read/delete on each shard. Indexed, bounded batches and deliberate pauses reduce load, but scanning millions of IDs still consumes database I/O and may slow normal searches. Use quiet hours and monitor your database and host.
-
-### Review possible matches (read-only)
-
-`/dedup review` looks for different IDs with exactly the same stored filename **and** byte size (within or across MongoDB shards). These are suggestions, not proof: filenames and sizes may collide, and there is no content comparison or deletion. Each page scans at most 100,000 sorted records or reports 20 candidate groups. Use `/dedup review next` to continue until no continuation is offered; `/dedup review` starts over. Progress is held in memory and is lost on restart, and concurrent catalog changes mean this is not a snapshot. Long groups show up to three IDs and a lower-bound count. Status and Stop work here too.
-
-The review requires an existing simple-collation compound index on `file_name`, `file_size`, `_id`, in that order, on **every** media collection. It refuses to run rather than launch a large unindexed sort. An administrator can create it separately, on each database (replace `YOUR_COLLECTION` with `COLLECTION_NAME`):
-
-```javascript
-db.getCollection("YOUR_COLLECTION").createIndex(
-  { file_name: 1, file_size: 1, _id: 1 },
-  { collation: { locale: "simple" } }
-)
-```
-
-Building an index on a large catalog can consume significant database storage, CPU and I/O, and can affect live searches; check provider limits and schedule it separately. The bot does not create this index automatically. Review currently supports MongoDB, not PostgreSQL.
-
 ### Distribute catalog files with /mongo
 
 Send this in the bot's private chat as a bot admin:
 
 ```text
-/mongo -1001234567890:100 -1009876543210:50 --limit 150
+/mongo -1001234567890 -1009876543210
 ```
 
-The bot previews the targets before sending; only the requesting admin can confirm, check **Status**, or **Stop**. Files are read in indexed ID order, deduplicated across shards by exact ID, and assigned round-robin: first to channel 1, second to channel 2, and so on. The optional `:100` limits **successful posts to that channel**; when full it is skipped. `--limit 150` limits total **file attempts**, including failures, across channels. Omit either for no such limit. Use 1–10 distinct numeric `-100...` channel/group IDs. The bot must already be a member with permission to post. The bot sends the stored Telegram file ID and uses its stored filename as a plain-text caption; it does not download files or remove existing posts. Test with a small limit first. Invalid/expired file IDs and permission errors count as failures; after five consecutive failures the job stops. Telegram FloodWaits are honored.
-
-The job reads small indexed pages and sends at most one file about every 1.2 seconds, with extra waits imposed by Telegram. It saves a checkpoint in the primary MongoDB `mongo_send_jobs` collection after each attempt. If the bot restarts (including its daily restart), an admin must use `/mongo resume` and confirm to continue, or `/mongo discard` to abandon the checkpoint before starting a new job. Previously sent posts are not removed. A crash after Telegram accepts a post but before the checkpoint is saved can repost that last file on resume; exactly-once delivery is not guaranteed. Deleting/replacing a configured collection blocks resume. The checkpoint is not a catalog snapshot: changes to IDs before the saved position are not picked up. The bot needs read/write permission for this collection. Run only one bot instance per token and avoid external edits to checkpoints.
-
-Both jobs run in the background with bounded memory, but they still share network, database and Telegram limits with searches; **zero lag cannot be guaranteed** on a small instance. Two and a half million files would take at least about 35 days at the default send rate even without FloodWaits or restarts. On Koyeb, plan for daily manual resumes and provider runtime limits, and use a small test job first.
 
 ## Deploy Shobana Filter Bot
 
