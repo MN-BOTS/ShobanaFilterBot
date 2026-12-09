@@ -21,6 +21,10 @@ With `DATABASE_URI` set, the primary database stores bot state and participates 
 
 The bot does not persist a general search history to MongoDB. Its short-lived search-result cache is in memory. Do not share database dumps publicly: they can contain user IDs, invite links, and captions.
 
+## Search cache lifetimes
+
+Searches are cached in memory, per page. `SEARCH_CACHE_TTL` (default 60 s) is how long a page with results stays cached; inserts no longer clear those pages — only deletes do — so indexing does not turn every search into a miss. `EMPTY_SEARCH_TTL` (default 300 s) applies to pages that found nothing, which are the costly case for a rare or misspelled title: they are re-scanned on every keystroke otherwise. Empty pages are dropped on the next insert, so a file indexed a second after a failed search is found by the next search. Both settings are seconds; `0` disables caching entirely for that kind of page.
+
 ## Optional: enable MongoDB Search for the media catalog
 
 This is optional. The default remains the existing MongoDB regex search (using the Rust worker when available), and PostgreSQL is unchanged. No migration or bot-managed index creation runs on startup.
@@ -31,7 +35,22 @@ This is optional. The default remains the existing MongoDB regex search (using t
 4. Search for common and rare titles, Malayalam titles, and a title with no matches. Compare the first page and pagination against the default mode using the same data. Check for `Indexed title search verified on … MongoDB media shard(s)` in the service logs. Measure uncached search time separately from cache hits; this feature targets the work MongoDB does to find matches, not Telegram delivery latency.
 5. To return to the old behavior, set `MONGO_INDEXED_SEARCH=false` or remove it and redeploy. You do not need to drop the index to roll back.
 
+For the text index the switch is `MONGO_TEXT_SEARCH=false`, which removes no data either: the index simply stops being used, and can be dropped later from the collection's index list if the storage is wanted back.
+
 Indexed mode searches **analyzed filename tokens** with all query terms required, then sorts by newest catalog entry. It is not a substring/regex search, so punctuation, token order, and partial titles can produce different results. Search indexes also update asynchronously; recently indexed files can take time to appear. Unsupported requests (including caption searches and very deep pages), index readiness failures, and query errors fall back to the existing path across all shards. A successful indexed query with **zero matches** does not fall back to a costly regex scan.
+
+## The MongoDB text index (on by default, no migration)
+
+Matching `file_name` with an unanchored, case-insensitive regex is the slow path: no ordinary MongoDB index can serve it, so each uncached search scans the collection on every shard — seconds on a catalogue of millions of files, and **always** for a rare title, because a scan can only stop early when many files match. `MONGO_TEXT_SEARCH` (default `true`) lets MongoDB build and maintain a `text` index on `file_name` and answer searches from it instead.
+
+1. Nothing to set: on startup the bot *starts building* the index (`MONGO_TEXT_INDEX`, default `file_name_text`) on every configured media collection in the background, and startup is not delayed by the build. The log shows `Building text index … on <collection> (N documents)` and, once it is usable, `Text index verified on N MongoDB media shard(s)`.
+2. The first build runs in the background and can take a long time on a large catalogue, and it uses extra storage and write throughput afterwards. Do it during quiet hours, and check the shard is healthy during the build. No documents are rewritten and nothing is backfilled: MongoDB indexes the existing names itself.
+3. Watch for `Text-index search verified on N MongoDB media shard(s)` in the logs. Until every shard reports the index, searches keep using the regex path. Failures log `Text-index search unavailable` (or `… needs a text index named …`) at most once a minute.
+4. The admin profile line then shows `backend text` with a `text Nms` span instead of `backend mongo`. Compare pages and pagination against the regex mode for common titles, Malayalam titles, single words, and partial words.
+
+This path is additive, not a replacement: it only answers when it finds something. A query with no match, or one the text index cannot serve, falls back to the regex search, so partial titles and uncommon spellings keep working exactly as before. MongoDB text search matches **whole words**, not substrings, and one text index per collection is allowed. The `$text` operator therefore also cannot be combined with caption matching; `USE_CAPTION_FILTER` and `MONGO_TEXT_SEARCH` are mutually exclusive, and the bot keeps the regex path when captions are enabled.
+
+If you have MongoDB Search (Atlas Search) available, `MONGO_INDEXED_SEARCH` measures better than the text index; the text index needs no index-definition paste and no per-shard Search set-up, so it is the cheaper option to try first.
 
 ## Where more RAM helps (and where it doesn't)
 

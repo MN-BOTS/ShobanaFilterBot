@@ -185,7 +185,11 @@ async def get_poster(query, bulk=False, id=False, file=None, kind=None):
                 year = list_to_str(year[:1]) 
         else:
             year = None
-        search_data = await search_imdb_async(title, page=1)
+        try:
+            search_data = await search_imdb_async(title, page=1)
+        except Exception as e:
+            logger.warning("IMDb search unavailable for %r: %s", title, e)
+            return None
         movie_list = search_data.get("results") or []
         if not movie_list:
             return None
@@ -204,7 +208,12 @@ async def get_poster(query, bulk=False, id=False, file=None, kind=None):
     else:
         movieid = query
 
-    movie = await asyncio.to_thread(title_details, movieid)
+    try:
+        movie = await asyncio.to_thread(title_details, movieid)
+    except Exception as e:
+        # Never let an IMDb outage break the search reply or the caption queue.
+        logger.warning("IMDb details unavailable for %s: %s", movieid, e)
+        return None
 
     plot = movie.get("Plot") or ""
     if plot and len(plot) > 800:

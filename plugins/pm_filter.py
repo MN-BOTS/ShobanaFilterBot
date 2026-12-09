@@ -30,9 +30,13 @@ from database.filters_mdb import (
     get_filters,
 )
 import logging
+import search_profile
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.ERROR)
+
+# Search profiling is owner/admin-only, so normal users never pay for it.
+search_profile.configure(admin for admin in ADMINS if isinstance(admin, int))
 
 BUTTONS = {}
 _RESULT_TOKENS = {}
@@ -174,9 +178,12 @@ async def next_page(bot, query):
         await query.answer(script.OLD_MES, show_alert=True)
         return
 
+    search_stats = {} if search_profile.is_admin(query.from_user) else None
+    search_started = search_profile.start()
     files, n_offset, total, search_time = await get_search_results(
-        search, offset=offset, filter=True, fast=True, return_time=True
+        search, offset=offset, filter=True, fast=True, return_time=True, stats=search_stats
     )
+    search_profile.log(query.from_user, search, search_stats, search_started, len(files))
     try:
         n_offset = int(n_offset)
     except:
@@ -839,6 +846,18 @@ def _run_in_background(coro):
     task.add_done_callback(_BACKGROUND_TASKS.discard)
 
 
+async def _send_search_profile(message, stats, started_at):
+    line = search_profile.summary(stats, started_at)
+    if not line:
+        return
+    try:
+        note = await message.reply_text(line, quote=True, disable_web_page_preview=True)
+    except Exception:
+        logger.exception("Failed to send the search profile")
+        return
+    _run_in_background(_delete_later(note, 120))
+
+
 async def _delete_later(message, delay):
     try:
         await asyncio.sleep(delay)
@@ -866,6 +885,8 @@ async def _expire_spell_check(message, key, movies):
 
 
 async def auto_filter(client, msg, spoll=False):
+    search_stats = None
+    search_started = None
     if not spoll:
         message = msg
         settings = await _search_settings(message.chat)
@@ -874,8 +895,10 @@ async def auto_filter(client, msg, spoll=False):
             return
         if 2 < len(message.text) < 100:
             search = message.text
+            search_stats = {} if search_profile.is_admin(message.from_user) else None
+            search_started = search_profile.start()
             files, offset, total_results, search_time = await get_search_results(
-                search.lower(), offset=0, filter=True, fast=True, return_time=True
+                search.lower(), offset=0, filter=True, fast=True, return_time=True, stats=search_stats
             )
             if not files:
                 if settings["spell_check"]:
@@ -907,7 +930,12 @@ async def auto_filter(client, msg, spoll=False):
     else:
         btn.append([InlineKeyboardButton(text="📃 1/1", callback_data="pages")])
 
+    imdb_started = search_profile.start()
     imdb = await get_poster(search, file=(files[0]).file_name) if settings["imdb"] else None
+    if search_stats is not None:
+        if settings["imdb"]:
+            search_stats["imdb_ms"] = search_profile.elapsed_ms(imdb_started)
+        search_profile.log(message.from_user, search, search_stats, search_started, len(files))
     TEMPLATE = settings['template']
     if imdb:
         cap = TEMPLATE.format(
@@ -983,6 +1011,10 @@ async def auto_filter(client, msg, spoll=False):
     if key is not None:
         _RESULT_TOKENS[key] = token
     _run_in_background(_expire_result(result_message, key, token))
+
+    if search_stats is not None:
+        # Owner/admin searches get the timing line right under the results too.
+        _run_in_background(_send_search_profile(result_message, search_stats, search_started))
 
     if spoll:
         await msg.message.delete()
