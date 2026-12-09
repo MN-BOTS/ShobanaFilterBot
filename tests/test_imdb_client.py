@@ -1,7 +1,7 @@
 import sys
 import types
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import imdb_client
 
@@ -69,10 +69,8 @@ class AyyodbSearchTest(unittest.TestCase):
             return dict(SEARCH_PAYLOAD, page=page)
 
         _install_module(search=search)
-        with patch.object(imdb_client.requests, "get") as http_get:
-            data = imdb_client.search_titles("inception", page=2)
+        data = imdb_client.search_titles("inception", page=2)
 
-        http_get.assert_not_called()
         self.assertEqual(calls, {"query": "inception", "page": 2, "per_page": 10})
         self.assertEqual(data["page"], 2)
         self.assertEqual(data["next_page"], 3)
@@ -130,25 +128,38 @@ class AyyodbSearchTest(unittest.TestCase):
         _install_module(search=MagicMock(side_effect=AssertionError("must not be called")))
         self.assertEqual(imdb_client.search_titles("   ")["results"], [])
 
-    def test_search_falls_back_to_http_when_package_missing(self):
-        response = MagicMock()
-        response.json.return_value = SEARCH_PAYLOAD
-        with patch.object(imdb_client, "_ayyo_search", return_value=None), patch.object(
-            imdb_client.requests, "get", return_value=response
-        ) as http_get:
-            data = imdb_client.search_titles("interstellar")
+    def test_people_ids_from_the_suggestion_feed_are_dropped(self):
+        """IMDb suggestions include people ("nm..."); they have no title page."""
+        payload = {
+            "Search": [
+                {"Title": "Carp Reborn", "Year": "2021", "imdbID": "nm0722209", "Type": "name"},
+                {"Title": "Carp Reborn", "Year": "2021", "imdbID": "tt15435370", "Type": "series"},
+                {"Title": "No id at all", "Year": "2020", "imdbID": "N/A", "Type": "movie"},
+            ],
+            "totalResults": "3",
+            "page": 1,
+            "nextPage": None,
+        }
+        _install_module(search=lambda query, *, page=1, per_page=10: payload)
 
-        http_get.assert_called_once()
-        self.assertIn(imdb_client.IMDB_API_BASE, http_get.call_args.args[0])
-        self.assertIn("q=interstellar", http_get.call_args.args[0])
-        self.assertEqual(data["results"][0]["Title"], "Inception")
+        results = imdb_client.search_titles("carp reborn")["results"]
+        self.assertEqual([item["imdbID"] for item in results], ["tt15435370"])
 
-    def test_search_raises_when_package_missing_and_fallback_disabled(self):
+    def test_search_without_a_backend_returns_no_results_instead_of_calling_an_api(self):
+        """There is no HTTP fallback: a missing package must not hit a third party."""
         with patch.object(imdb_client, "_ayyo_search", return_value=None), patch.object(
-            imdb_client, "IMDB_HTTP_FALLBACK", False
+            imdb_client.logger, "warning"
         ):
-            with self.assertRaises(imdb_client.IMDBClientError):
-                imdb_client.search_titles("inception")
+            data = imdb_client.search_titles("inception")
+
+        self.assertEqual(data, {"results": [], "page": 1, "next_page": None, "total_results": 0})
+
+    def test_search_failure_is_reported_as_no_results(self):
+        _install_module(search=MagicMock(side_effect=RuntimeError("upstream down")))
+        with patch.object(imdb_client.logger, "warning") as warning:
+            data = imdb_client.search_titles("inception")
+        self.assertEqual(data["results"], [])
+        warning.assert_called()
 
 
 class AyyodbTitleTest(unittest.TestCase):
@@ -160,10 +171,9 @@ class AyyodbTitleTest(unittest.TestCase):
     def test_get_title_normalises_payload(self):
         seen = {}
         _install_module(get_title=lambda imdb_id: seen.setdefault(imdb_id, TITLE_PAYLOAD))
-        with patch.object(imdb_client.requests, "get") as http_get:
-            detail = imdb_client.title_details("tt1375666")
 
-        http_get.assert_not_called()
+        detail = imdb_client.title_details("tt1375666")
+
         self.assertIn("tt1375666", seen)
         self.assertEqual(detail["Title"], "Inception")
         self.assertEqual(detail["imdbRating"], "8.8")
@@ -206,6 +216,24 @@ class AyyodbTitleTest(unittest.TestCase):
         with self.assertRaises(imdb_client.IMDBClientError):
             imdb_client.title_details("   ")
 
+    def test_people_ids_are_rejected_before_any_lookup(self):
+        get_title = MagicMock()
+        _install_module(get_title=get_title)
+        with self.assertRaises(imdb_client.IMDBClientError):
+            imdb_client.title_details("nm0722209")
+        get_title.assert_not_called()
+
+    def test_title_lookup_failure_raises_instead_of_calling_an_api(self):
+        _install_module(get_title=MagicMock(side_effect=RuntimeError("upstream down")))
+        with patch.object(imdb_client.logger, "warning"):
+            with self.assertRaises(imdb_client.IMDBClientError):
+                imdb_client.title_details("tt1375666")
+
+    def test_is_title_id(self):
+        self.assertTrue(imdb_client.is_title_id("tt1375666"))
+        self.assertFalse(imdb_client.is_title_id("nm0722209"))
+        self.assertFalse(imdb_client.is_title_id("N/A"))
+        self.assertFalse(imdb_client.is_title_id(None))
 
 
 class BestMatchTest(unittest.TestCase):
@@ -247,6 +275,15 @@ class BestMatchTest(unittest.TestCase):
 
     def test_empty_results_return_none(self):
         self.assertIsNone(imdb_client.best_match([], "anything"))
+
+
+class NoThirdPartyApiTest(unittest.TestCase):
+    def test_the_vercel_imdb_api_is_gone(self):
+        """The bot must never call the paid/gone mn-api-imdb endpoint again."""
+        source = (__import__("pathlib").Path(imdb_client.__file__)).read_text()
+        self.assertNotIn("mn-api-imdb", source)
+        self.assertNotIn("IMDB_API_BASE", source)
+        self.assertFalse(hasattr(imdb_client, "requests"))
 
 
 if __name__ == "__main__":

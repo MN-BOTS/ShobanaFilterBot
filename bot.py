@@ -112,6 +112,8 @@ class Bot(Client):
         temp.BANNED_CHATS = b_chats
         await super().start()
         await asyncio.gather(Media.ensure_indexes(), db.ensure_indexes())
+        if hasattr(Media, 'start_text_index_build'):
+            Media.start_text_index_build()
         me = await self.get_me()
         temp.ME = me.id
         temp.U_NAME = me.username

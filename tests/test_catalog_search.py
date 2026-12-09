@@ -21,6 +21,10 @@ def load_catalog(*, mongo, store=None):
     settings.USE_CAPTION_FILTER = False
     settings.MONGO_INDEXED_SEARCH = False
     settings.MONGO_SEARCH_INDEX = "media_titles"
+    settings.SEARCH_CACHE_TTL = 60
+    settings.EMPTY_SEARCH_TTL = 300
+    settings.MONGO_TEXT_SEARCH = False
+    settings.MONGO_TEXT_INDEX = 'file_name_text'
     for shard in range(2, 6):
         setattr(settings, f'DATABASE_URI{shard}', '')
         setattr(settings, f'DATABASE_NAME{shard}', 'catalog')
@@ -61,6 +65,30 @@ def telegram_media():
 
 # Existing catalog ID for the fixture, generated using the old encoder.
 LEGACY_CATALOG_ID = 'BAADAgADt3oABi5qAAYWBA'
+
+
+class SearchCacheLifecycleTest(IsolatedAsyncioTestCase):
+    async def test_saving_a_file_does_not_flush_cached_searches(self):
+        """Indexing is continuous; flushing on every insert made every search a miss."""
+        catalog = load_catalog(mongo=True)
+        catalog._target_collection = MagicMock(
+            return_value=SimpleNamespace(insert_one=AsyncMock(return_value=None))
+        )
+        media_item = SimpleNamespace(
+            file_id=LEGACY_CATALOG_ID,
+            file_name='Kgf.Chapter.2.2022.mkv',
+            file_size=42,
+            file_type='video',
+            mime_type='video/mkv',
+            caption=None,
+        )
+        with patch.object(catalog._SEARCH_CACHE, 'invalidate') as invalidate, \
+                patch.object(catalog._SEARCH_CACHE, 'drop_empty') as drop_empty:
+            result = await catalog.save_file(media_item)
+
+        self.assertEqual(result, (True, 1))
+        invalidate.assert_not_called()
+        drop_empty.assert_called_once()
 
 
 class CatalogSearchTest(IsolatedAsyncioTestCase):

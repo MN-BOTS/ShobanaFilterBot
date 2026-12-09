@@ -28,35 +28,25 @@ plugins already consume, so handlers did not need to change:
                          "total_results": int}
     title_details()  -> {"Title": ..., "Year": ..., "imdbID": ..., ...}
 
-A legacy HTTP endpoint remains as an opt-out-able safety net for deployments
-where the package is not installed yet (``IMDB_HTTP_FALLBACK=false`` disables it).
+Only ayyodb is used. If the package is missing or an upstream lookup fails, the
+bot skips the IMDb block instead of calling any third-party API.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import os
+import re
 from typing import Any, Dict, List, Optional
-from urllib.parse import quote_plus
-
-import requests
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 AYYO_PER_PAGE = 10
-HTTP_TIMEOUT = 10
 MAX_QUERY_LENGTH = 200
 
-IMDB_HTTP_FALLBACK = os.environ.get("IMDB_HTTP_FALLBACK", "True").strip().lower() in (
-    "true",
-    "1",
-    "yes",
-    "y",
-    "on",
-)
-IMDB_API_BASE = os.environ.get("IMDB_API_BASE", "https://mn-api-imdb.vercel.app/api/search")
+# IMDb title ids only: "nm..." entries are people and cannot be used as a title.
+TITLE_ID_PATTERN = re.compile(r"^tt\d{5,12}$")
 
 NA = "N/A"
 
@@ -66,7 +56,7 @@ _ayyo_checked = False
 
 
 class IMDBClientError(RuntimeError):
-    """Raised when neither ayyodb nor the fallback endpoint can answer."""
+    """Raised when ayyodb is unavailable or returns unusable data."""
 
 
 # --------------------------------------------------------------------------- #
@@ -223,7 +213,13 @@ def _normalize_search(raw: Any, page: int, per_page: int) -> Dict[str, Any]:
     items = _field(raw, "Search", "search", "results", default=[]) or []
     if isinstance(items, dict):  # be forgiving about single-item payloads
         items = [items]
-    results = [_normalize_item(item) for item in items]
+    results = []
+    for item in items:
+        normalized = _normalize_item(item)
+        # IMDb's suggestion feed also returns people ("nm...") and companies;
+        # they have no title page, so drop them before the picker sees them.
+        if is_title_id(normalized["imdbID"]):
+            results.append(normalized)
 
     total = _as_int(_field(raw, "totalResults", "total_results", "total", default=0)) or 0
     next_page = _as_int(_field(raw, "nextPage", "next_page", default=None))
@@ -321,37 +317,6 @@ def best_match(results: List[Dict[str, Any]], query: str, year: Any = None) -> O
 
 
 # --------------------------------------------------------------------------- #
-# Fallback HTTP endpoint (only when ayyodb cannot answer)
-# --------------------------------------------------------------------------- #
-def _http_json(url: str) -> Dict[str, Any]:
-    response = requests.get(url, timeout=HTTP_TIMEOUT)
-    response.raise_for_status()
-    return response.json()
-
-
-def _require_fallback() -> None:
-    if not IMDB_HTTP_FALLBACK:
-        raise IMDBClientError(
-            "ayyo-db is unavailable and IMDB_HTTP_FALLBACK is disabled; install it "
-            "with `pip install --extra-index-url https://ayyo-db-docs.pages.dev/simple ayyo-db`."
-        )
-
-
-def _http_search(query: str, page: int) -> Dict[str, Any]:
-    _require_fallback()
-    logger.info("Falling back to %s for IMDb search", IMDB_API_BASE)
-    payload = _http_json(f"{IMDB_API_BASE}?q={quote_plus(query)}&page={page}")
-    return _normalize_search(payload, page, AYYO_PER_PAGE)
-
-
-def _http_title(imdb_id: str) -> Dict[str, Any]:
-    _require_fallback()
-    logger.info("Falling back to %s for IMDb title %s", IMDB_API_BASE, imdb_id)
-    payload = _http_json(f"{IMDB_API_BASE}?id={quote_plus(imdb_id)}")
-    return _normalize_title(payload, imdb_id)
-
-
-# --------------------------------------------------------------------------- #
 # Public (synchronous) API — call through the async wrappers from handlers
 # --------------------------------------------------------------------------- #
 def search_titles(query: str, page: int = 1, per_page: int = AYYO_PER_PAGE) -> Dict[str, Any]:
@@ -369,8 +334,14 @@ def search_titles(query: str, page: int = 1, per_page: int = AYYO_PER_PAGE) -> D
         raw = None
 
     if raw is None:
-        return _http_search(query, page)
+        logger.warning("No IMDb backend available; returning no results for %r", query)
+        return {"results": [], "page": page, "next_page": None, "total_results": 0}
     return _normalize_search(raw, page, per_page)
+
+
+def is_title_id(imdb_id: Any) -> bool:
+    """True for a title id such as tt1375666 (people ids like nm0722209 are not)."""
+    return bool(TITLE_ID_PATTERN.match(str(imdb_id or "").strip()))
 
 
 def title_details(imdb_id: str) -> Dict[str, Any]:
@@ -378,6 +349,10 @@ def title_details(imdb_id: str) -> Dict[str, Any]:
     imdb_id = str(imdb_id or "").strip()
     if not imdb_id:
         raise IMDBClientError("An IMDb title id such as tt1375666 is required")
+    if not is_title_id(imdb_id):
+        raise IMDBClientError(
+            f"{imdb_id!r} is not an IMDb title id (people ids like 'nm0722209' have no metadata page)"
+        )
 
     try:
         raw = _ayyo_title(imdb_id)
@@ -386,7 +361,7 @@ def title_details(imdb_id: str) -> Dict[str, Any]:
         raw = None
 
     if raw is None:
-        return _http_title(imdb_id)
+        raise IMDBClientError(f"ayyo-db could not fetch details for {imdb_id}")
     return _normalize_title(raw, imdb_id)
 
 

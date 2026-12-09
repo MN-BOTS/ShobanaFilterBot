@@ -1,0 +1,13 @@
+# Local credentials, sessions, and logs
+.env
+.env.*
+!.env.example
+*.session
+*.session-*
+TelegramBot.txt*
+
+# Local Python environment and build output
+.venv/
+__pycache__/
+.pytest_cache/
+rust-bot/target/

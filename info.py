@@ -69,6 +69,22 @@ DATABASE_NAME = environ.get('DATABASE_NAME', "Cluster0")
 COLLECTION_NAME = environ.get('COLLECTION_NAME', 'mn_files')
 MONGO_INDEXED_SEARCH = is_enabled(environ.get('MONGO_INDEXED_SEARCH', 'false'), False)
 MONGO_SEARCH_INDEX = environ.get('MONGO_SEARCH_INDEX', 'media_titles').strip() or 'media_titles'
+# MongoDB text index on file_name: no backfill, no new fields, and it only
+# answers when it finds something (the regex path still runs otherwise). On by
+# default because a rare title otherwise scans the whole catalog per search.
+MONGO_TEXT_SEARCH = is_enabled(environ.get('MONGO_TEXT_SEARCH', 'true'), True)
+MONGO_TEXT_INDEX = environ.get('MONGO_TEXT_INDEX', 'file_name_text').strip() or 'file_name_text'
+try:
+    SEARCH_CACHE_TTL = max(0, int(environ.get('SEARCH_CACHE_TTL', '60')))
+except ValueError:
+    SEARCH_CACHE_TTL = 60
+# Empty pages (a title that is not in the catalog) are cached for longer: they
+# still cost the full scan to produce, and indexing clears them on the next
+# insert, so a newly added file appears at once.
+try:
+    EMPTY_SEARCH_TTL = max(0, int(environ.get('EMPTY_SEARCH_TTL', '300')))
+except ValueError:
+    EMPTY_SEARCH_TTL = 300
 DATABASE_URI2 = environ.get('DATABASE_URI2', "")
 DATABASE_URI3 = environ.get('DATABASE_URI3', "")
 DATABASE_URI4 = environ.get('DATABASE_URI4', "")

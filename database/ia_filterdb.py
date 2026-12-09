@@ -15,19 +15,28 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from database.atlas_search import AtlasCatalogSearch, MEDIA_PROJECTION
 from database.search_cache import SearchCache
+from database.text_search import (
+    DEFAULT_INDEX_NAME as DEFAULT_TEXT_INDEX, TextCatalogSearch,
+)
 from sqlalchemy import text
 
 from info import (
-    DATABASE_URI, DATABASE_NAME, COLLECTION_NAME, USE_CAPTION_FILTER,
+    DATABASE_URI, DATABASE_NAME, COLLECTION_NAME, USE_CAPTION_FILTER, SEARCH_CACHE_TTL,
+    EMPTY_SEARCH_TTL,
     DATABASE_URI2, DATABASE_URI3, DATABASE_URI4, DATABASE_URI5,
     DATABASE_NAME2, DATABASE_NAME3, DATABASE_NAME4, DATABASE_NAME5,
     MONGO_INDEXED_SEARCH, MONGO_SEARCH_INDEX,
+    MONGO_TEXT_SEARCH, MONGO_TEXT_INDEX,
 )
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
-_SEARCH_CACHE = SearchCache()
+_SEARCH_CACHE = SearchCache(
+    ttl=SEARCH_CACHE_TTL,
+    empty_ttl=EMPTY_SEARCH_TTL,
+    is_empty=lambda page: not page[0],
+)
 _CATALOG_DELETE_LOCK = asyncio.Lock()
 
 
@@ -37,9 +46,20 @@ def _finish_search(files, next_offset, total_results, started_at, return_time):
         return files, next_offset, total_results, elapsed
     return files, next_offset, total_results
 
+
+def _mark(stats, key, started_at):
+    """Record a millisecond span in the caller's profiling dict, if any.
+
+    ``stats`` is None for normal users, so this stays a no-op on the hot path.
+    """
+    if stats is not None:
+        stats[key] = round((time.perf_counter() - started_at) * 1000, 1)
+
 USE_MONGO = bool(DATABASE_URI)
 _rust_search = None
 _atlas_search = None
+_text_search = None
+_TEXT_INDEX_TASKS = set()
 
 
 async def close_search_worker():
@@ -221,6 +241,11 @@ if USE_MONGO:
         _atlas_search = AtlasCatalogSearch(_mongo_collections, MONGO_SEARCH_INDEX)
     elif MONGO_INDEXED_SEARCH:
         logger.info("Indexed title search disabled because caption search is enabled")
+    if MONGO_TEXT_SEARCH:
+        if USE_CAPTION_FILTER:
+            logger.info("Text-index search disabled because caption search is enabled")
+        else:
+            _text_search = TextCatalogSearch(_mongo_collections, MONGO_TEXT_INDEX)
     MONGO_SHARD_COUNT = len(_mongo_collections)
     logger.info("Media DB shards enabled: %d", MONGO_SHARD_COUNT)
 
@@ -342,6 +367,42 @@ if USE_MONGO:
             await asyncio.gather(*tasks)
 
         @staticmethod
+        def start_text_index_build():
+            """Build the optional text index without holding up bot startup.
+
+            MongoDB indexes the existing names itself, so there is nothing to
+            backfill. The build can take a long time on a large catalog, and
+            searches simply keep using the regex path until it is ready.
+            """
+            async def build(col):
+                try:
+                    try:
+                        total = await col.estimated_document_count()
+                    except Exception:
+                        total = 'unknown'
+                    logger.info(
+                        "Building text index %r on %s (%s documents); set "
+                        "MONGO_TEXT_SEARCH=false to keep the regex-only path",
+                        MONGO_TEXT_INDEX or DEFAULT_TEXT_INDEX, col.name, total,
+                    )
+                    await col.create_index(
+                        [('file_name', 'text')],
+                        name=MONGO_TEXT_INDEX or DEFAULT_TEXT_INDEX,
+                    )
+                    logger.info("Text index ready on %s", col.name)
+                except OperationFailure as exc:
+                    # One text index per collection: an existing one is usable
+                    # as-is, and the readiness check finds it by key.
+                    logger.warning("Text index not created on %s: %s", col.name, exc)
+                except Exception:
+                    logger.exception("Text index build failed on %s", col.name)
+
+            for col in _mongo_collections:
+                task = asyncio.get_running_loop().create_task(build(col))
+                _TEXT_INDEX_TASKS.add(task)
+                task.add_done_callback(_TEXT_INDEX_TASKS.discard)
+
+        @staticmethod
         async def count_documents(query=None):
             q = query or {}
             if MONGO_SHARD_COUNT == 1:
@@ -417,7 +478,11 @@ async def save_file(media):
         }
         try:
             await _target_collection(file_id).insert_one(doc)
-            _SEARCH_CACHE.invalidate()
+            # Inserts only add a file, so pages with results stay valid for their
+            # TTL (flushing them here made every search a cache miss while
+            # indexing). Only "nothing found" pages can go stale, and those are
+            # exactly what this drops.
+            _SEARCH_CACHE.drop_empty()
         except DuplicateKeyError:
             logger.warning(f'{getattr(media, "file_name", "NO_FILE")} is already saved in database')
             return False, 0
@@ -445,7 +510,8 @@ async def save_file(media):
                 "caption": media.caption.html if media.caption else None,
             },
         )
-    _SEARCH_CACHE.invalidate()
+    # Same as the MongoDB path: pages with results stay cached, empty ones go.
+    _SEARCH_CACHE.drop_empty()
     return True, 1
 
 
@@ -523,8 +589,15 @@ async def get_search_results(
     filter=False,
     fast=False,
     return_time=False,
+    stats=None,
 ):
-    """Return matching media files, next offset, total result count, and optionally elapsed time."""
+    """Return matching media files, next offset, total result count, and optionally elapsed time.
+
+    Pass a dict as ``stats`` (admin/owner searches only) to receive a timing
+    breakdown: ``cache`` hit/miss, ``backend`` (atlas/text/rust/mongo/sql/cache),
+    and the millisecond spans ``db_ms``, ``filter_ms``, ``rust_ms``, ``text_ms``,
+    ``mongo_ms``, ``atlas_ms`` and ``sql_ms``. ``stats=None`` costs nothing.
+    """
 
     started_at = time.perf_counter()
     query = (query or '').strip()
@@ -534,10 +607,22 @@ async def get_search_results(
     if max_results == 0:
         return _finish_search([], '', 0, started_at, return_time)
 
+    if stats is not None:
+        stats['cache'] = 'hit'
+
+    async def _load():
+        if stats is not None:
+            stats['cache'] = 'miss'
+        return await _load_search_results(query, file_type, max_results, offset, fast, stats)
+
     cache_key = (query.lower(), file_type, max_results, offset, bool(USE_CAPTION_FILTER), bool(USE_MONGO), fast)
-    result = await _SEARCH_CACHE.get_or_load(
-        cache_key, lambda: _load_search_results(query, file_type, max_results, offset, fast),
-    )
+    result = await _SEARCH_CACHE.get_or_load(cache_key, _load)
+    if stats is not None:
+        # A cache read never reaches a backend, so nothing set it: say so
+        # instead of leaking 'backend unknown' into the admin profile line.
+        if stats.get('cache') == 'hit':
+            stats.setdefault('backend', 'cache')
+        stats['db_ms'] = round((time.perf_counter() - started_at) * 1000, 1)
     return _finish_search(*result, started_at, return_time)
 
 
@@ -597,25 +682,54 @@ def _search_sql(query, file_type, max_results, offset, fast):
     return files, next_offset, total_results
 
 
-async def _load_search_results(query, file_type, max_results, offset, fast):
+async def _load_search_results(query, file_type, max_results, offset, fast, stats=None):
     if not USE_MONGO:
-        return await _run_sql_read(_search_sql, query, file_type, max_results, offset, fast)
+        span = time.perf_counter()
+        result = await _run_sql_read(_search_sql, query, file_type, max_results, offset, fast)
+        if stats is not None:
+            stats['backend'] = 'sql'
+        _mark(stats, 'sql_ms', span)
+        return result
 
     if _atlas_search is not None:
+        span = time.perf_counter()
         indexed = await _atlas_search.search(query, file_type, offset, max_results, fast)
+        _mark(stats, 'atlas_ms', span)
         if indexed is not None:
+            if stats is not None:
+                stats['backend'] = 'atlas'
             docs, next_offset, total_results = indexed
             return [_as_media_doc(doc) for doc in docs], next_offset, total_results
 
+    if _text_search is not None:
+        span = time.perf_counter()
+        indexed = await _text_search.search(query, file_type, offset, max_results, fast)
+        _mark(stats, 'text_ms', span)
+        if indexed is not None:
+            if stats is not None:
+                stats['backend'] = 'text'
+            docs, next_offset, total_results = indexed
+            return [_as_media_doc(doc) for doc in docs], next_offset, total_results
+
+    span = time.perf_counter()
     try:
         search_filter = _build_mongo_search_filter(query, file_type=file_type)
     except Exception:
         return [], '', 0
+    _mark(stats, 'filter_ms', span)
 
+    span = time.perf_counter()
     rust_result = await _rust_search.search(search_filter, offset, max_results, fast)
+    _mark(stats, 'rust_ms', span)
     if rust_result is not None:
+        if stats is not None:
+            stats['backend'] = 'rust'
         docs, next_offset, total_results = rust_result
         return [_as_media_doc(doc) for doc in docs], next_offset, total_results
+
+    if stats is not None:
+        stats['backend'] = 'mongo'
+    mongo_started = time.perf_counter()
 
     if MONGO_SHARD_COUNT == 1:
         col = _mongo_collections[0]
@@ -640,6 +754,7 @@ async def _load_search_results(query, file_type, max_results, offset, fast):
             if next_offset >= total_results:
                 next_offset = ''
             files = [_as_media_doc(d) for d in docs]
+        _mark(stats, 'mongo_ms', mongo_started)
         return files, next_offset, total_results
 
     fetch_limit = offset + max_results + (1 if fast else 0)
@@ -675,6 +790,7 @@ async def _load_search_results(query, file_type, max_results, offset, fast):
     elif next_offset >= total_results:
         next_offset = ''
 
+    _mark(stats, 'mongo_ms', mongo_started)
     return files, next_offset, total_results
 
 
