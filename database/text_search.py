@@ -5,14 +5,23 @@ case-insensitive regex. MongoDB cannot use any index for that, so every miss
 scans (and in-memory sorts) the whole collection — seconds on a large catalog.
 
 A ``text`` index is maintained by MongoDB itself, so this path needs no
-backfill script and no extra field on existing documents: enable
-``MONGO_TEXT_SEARCH`` and the index is created on the next startup.
+backfill script and no extra field on existing documents.
 
-It is deliberately *additive*. :meth:`TextCatalogSearch.search` returns
-``None`` whenever it cannot answer (index missing, timeout, error, or no
-match at all), and the caller then runs the original regex search. Behaviour
-is therefore identical to before; only the common "that title exists" case
-gets the fast path.
+Why only one word at a time
+---------------------------
+MongoDB's ``$text`` operator takes its terms as a **logical OR**: searching
+``salt n pepper 2011`` matches every document that contains ``2011``, not the
+documents that contain all four words. Letting that answer a search means
+returning unrelated titles, so this path only handles single-term queries,
+where OR and AND are the same thing (``kgf``, ``Innale``, ``2011``).
+
+The caller's own ``file_name`` regex is applied on top of the ``$text``
+candidates, so the documents returned are exactly the ones the regex search
+would return — the index only makes finding those candidates cheap.
+
+Everything else — no match, several words, index missing or still building,
+timeout, any MongoDB error — returns ``None`` and the caller runs the
+original regex search unchanged.
 """
 
 import asyncio
@@ -41,7 +50,7 @@ def text_query(query):
     """Flatten a user query into a ``$text`` search string, or ``''``.
 
     ``$text`` has its own mini-language: ``-term`` negates, ``"a b"`` is a
-    phrase, ``\"`` escapes. Splitting on everything that is not alphanumeric
+    phrase, ``\\`` escapes. Splitting on everything that is not alphanumeric
     keeps user input literal, so a stray ``-`` or quote can never change the
     meaning of a search or make MongoDB raise.
     """
@@ -57,16 +66,23 @@ class TextCatalogSearch:
         self._retry_at = 0
         self._status_lock = asyncio.Lock()
 
-    async def search(self, query, file_type, offset, limit, fast):
-        """Return a page tuple ``(docs, next_offset, total)``, or ``None``."""
+    async def search(self, query, file_type, offset, limit, fast, name_filter=None):
+        """Return a page tuple ``(docs, next_offset, total)``, or ``None``.
+
+        ``name_filter`` is the caller's regex filter (``{'file_name': regex}``).
+        It is mandatory: without it the ``$text`` OR could return unrelated
+        titles, so refusing to answer is the safer choice.
+        """
         text = text_query(query)
         if (not text
+                or ' ' in text          # several words: $text would OR them
+                or not name_filter
                 or not (0 <= offset <= _MAX_OFFSET and 1 <= limit <= _MAX_LIMIT)
                 or time.monotonic() < self._retry_at):
             return None
         try:
             page = await asyncio.wait_for(
-                self._query(text, file_type, offset, limit, fast), _TIMEOUT
+                self._query(text, file_type, offset, limit, fast, name_filter), _TIMEOUT
             )
         except (PyMongoError, asyncio.TimeoutError, ValueError, TypeError):
             self._ready_until = 0
@@ -117,10 +133,13 @@ class TextCatalogSearch:
                        for item in key)
         return False
 
-    async def _query(self, text, file_type, offset, limit, fast):
+    async def _query(self, text, file_type, offset, limit, fast, name_filter):
         if not await self._ensure_indexes():
             return None
-        search_filter = {'$text': {'$search': text}}
+        # $text narrows the candidates through the index; the regex keeps the
+        # answer identical to the regex search.
+        search_filter = dict(name_filter)
+        search_filter['$text'] = {'$search': text}
         if file_type:
             search_filter['file_type'] = file_type
         single = len(self._collections) == 1

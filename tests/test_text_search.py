@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib.util
+import re
 from pathlib import Path
 import sys
 from unittest import IsolatedAsyncioTestCase
@@ -10,6 +11,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from pymongo.errors import OperationFailure
 
 from database.text_search import TextCatalogSearch, text_query
+
+
+NAME = {'file_name': re.compile(r'(\b|[.: ])kgf(\b|[.: ])', re.IGNORECASE)}
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,18 +56,20 @@ class TextCatalogSearchTest(IsolatedAsyncioTestCase):
     async def test_single_shard_page_in_fast_mode(self):
         rows = [doc('KGF Chapter 2', 3), doc('KGF Chapter 1', 2), doc('KGF', 1)]
         col = shard(rows)
-        found = await TextCatalogSearch([col]).search('kgf', None, 0, 2, True)
+        found = await TextCatalogSearch([col]).search('kgf', None, 0, 2, True, name_filter=NAME)
         self.assertIsNotNone(found)
         docs, next_offset, total = found
         self.assertEqual([d['file_name'] for d in docs], ['KGF Chapter 2', 'KGF Chapter 1'])
         self.assertEqual(next_offset, 2)
         self.assertEqual(total, 3)  # page + one for "there is more"
         col.find.assert_called_once()
-        self.assertEqual(col.find.call_args.args[0], {'$text': {'$search': 'kgf'}})
+        sent = col.find.call_args.args[0]
+        self.assertEqual(sent['$text'], {'$search': 'kgf'})
+        self.assertIs(sent['file_name'], NAME['file_name'])  # regex still decides
 
     async def test_no_more_pages(self):
         col = shard([doc('KGF', 1)])
-        docs, next_offset, total = await TextCatalogSearch([col]).search('kgf', None, 0, 10, True)
+        docs, next_offset, total = await TextCatalogSearch([col]).search('kgf', None, 0, 10, True, name_filter=NAME)
         self.assertEqual(len(docs), 1)
         self.assertEqual(next_offset, '')
         self.assertEqual(total, 1)
@@ -71,24 +77,24 @@ class TextCatalogSearchTest(IsolatedAsyncioTestCase):
     async def test_multi_shard_merges_newest_first(self):
         first = shard([doc('KGF a', 4), doc('KGF c', 2)])
         second = shard([doc('KGF b', 3), doc('KGF d', 1)])
-        docs, next_offset, total = await TextCatalogSearch([first, second]).search('kgf', None, 0, 2, True)
+        docs, next_offset, total = await TextCatalogSearch([first, second]).search('kgf', None, 0, 2, True, name_filter=NAME)
         self.assertEqual([d['file_name'] for d in docs], ['KGF a', 'KGF b'])
         self.assertEqual(next_offset, 2)
 
     async def test_exact_count_without_fast(self):
         col = shard([doc('KGF', 1)], count=1)
-        docs, next_offset, total = await TextCatalogSearch([col]).search('kgf', None, 0, 10, False)
+        docs, next_offset, total = await TextCatalogSearch([col]).search('kgf', None, 0, 10, False, name_filter=NAME)
         self.assertEqual(total, 1)
         self.assertEqual(next_offset, '')
 
     async def test_no_match_falls_back_to_the_caller(self):
         """An empty page must not be answered here: regex also finds partial words."""
-        self.assertIsNone(await TextCatalogSearch([shard([])]).search('kgf', None, 0, 10, True))
+        self.assertIsNone(await TextCatalogSearch([shard([])]).search('kgf', None, 0, 10, True, name_filter=NAME))
 
     async def test_missing_index_falls_back(self):
         col = shard([doc('KGF', 1)], indexes='something_else')
         col.index_information = AsyncMock(return_value={'other': {'key': [('created_at', -1)]}})
-        self.assertIsNone(await TextCatalogSearch([col]).search('kgf', None, 0, 10, True))
+        self.assertIsNone(await TextCatalogSearch([col]).search('kgf', None, 0, 10, True, name_filter=NAME))
         col.find.assert_not_called()
 
     async def test_index_under_another_name_is_accepted(self):
@@ -96,31 +102,44 @@ class TextCatalogSearchTest(IsolatedAsyncioTestCase):
         col.index_information = AsyncMock(
             return_value={'custom_name': {'key': [('file_name', 'text')]}}
         )
-        found = await TextCatalogSearch([col]).search('kgf', None, 0, 10, True)
+        found = await TextCatalogSearch([col]).search('kgf', None, 0, 10, True, name_filter=NAME)
         self.assertIsNotNone(found)
 
     async def test_server_error_disables_the_path_temporarily(self):
         col = shard([], error=OperationFailure('text index required'))
         search = TextCatalogSearch([col])
-        self.assertIsNone(await search.search('kgf', None, 0, 10, True))
+        self.assertIsNone(await search.search('kgf', None, 0, 10, True, name_filter=NAME))
         # Second attempt in the same window must not touch MongoDB at all.
         col.index_information.reset_mock()
-        self.assertIsNone(await search.search('kgf', None, 0, 10, True))
+        self.assertIsNone(await search.search('kgf', None, 0, 10, True, name_filter=NAME))
         col.index_information.assert_not_called()
 
     async def test_file_type_is_pushed_into_the_query(self):
         col = shard([doc('KGF', 1)])
-        await TextCatalogSearch([col]).search('kgf', 'video', 0, 10, True)
-        self.assertEqual(
-            col.find.call_args.args[0],
-            {'$text': {'$search': 'kgf'}, 'file_type': 'video'},
+        await TextCatalogSearch([col]).search('kgf', 'video', 0, 10, True, name_filter=NAME)
+        sent = col.find.call_args.args[0]
+        self.assertEqual(sent['file_type'], 'video')
+        self.assertIn('file_name', sent)
+
+    async def test_several_words_are_never_answered_from_the_text_index(self):
+        """$text ORs its terms: "salt n pepper 2011" would return every 2011 file."""
+        col = shard([doc('Black Mirror 2011 S06E02', 1)])
+        search = TextCatalogSearch([col])
+        self.assertIsNone(
+            await search.search('salt n pepper 2011', None, 0, 10, True, name_filter=NAME)
         )
+        col.find.assert_not_called()
+
+    async def test_a_missing_regex_filter_is_refused(self):
+        """Without the caller's regex the index could answer with unrelated titles."""
+        col = shard([doc('KGF', 1)])
+        self.assertIsNone(await TextCatalogSearch([col]).search('kgf', None, 0, 10, True))
 
     async def test_out_of_range_requests_are_left_to_the_caller(self):
         col = shard([doc('KGF', 1)])
         search = TextCatalogSearch([col])
-        self.assertIsNone(await search.search('kgf', None, 9000, 10, True))
-        self.assertIsNone(await search.search('kgf', None, 0, 0, True))
+        self.assertIsNone(await search.search('kgf', None, 9000, 10, True, name_filter=NAME))
+        self.assertIsNone(await search.search('kgf', None, 0, 0, True, name_filter=NAME))
         col.find.assert_not_called()
 
 

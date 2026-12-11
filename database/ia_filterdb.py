@@ -701,22 +701,26 @@ async def _load_search_results(query, file_type, max_results, offset, fast, stat
             docs, next_offset, total_results = indexed
             return [_as_media_doc(doc) for doc in docs], next_offset, total_results
 
-    if _text_search is not None:
-        span = time.perf_counter()
-        indexed = await _text_search.search(query, file_type, offset, max_results, fast)
-        _mark(stats, 'text_ms', span)
-        if indexed is not None:
-            if stats is not None:
-                stats['backend'] = 'text'
-            docs, next_offset, total_results = indexed
-            return [_as_media_doc(doc) for doc in docs], next_offset, total_results
-
     span = time.perf_counter()
     try:
         search_filter = _build_mongo_search_filter(query, file_type=file_type)
     except Exception:
         return [], '', 0
     _mark(stats, 'filter_ms', span)
+
+    if _text_search is not None:
+        span = time.perf_counter()
+        # The regex filter travels with the request: the text index only makes
+        # finding those documents cheaper, it never decides the result set.
+        indexed = await _text_search.search(
+            query, file_type, offset, max_results, fast, name_filter=search_filter,
+        )
+        _mark(stats, 'text_ms', span)
+        if indexed is not None:
+            if stats is not None:
+                stats['backend'] = 'text'
+            docs, next_offset, total_results = indexed
+            return [_as_media_doc(doc) for doc in docs], next_offset, total_results
 
     span = time.perf_counter()
     rust_result = await _rust_search.search(search_filter, offset, max_results, fast)
