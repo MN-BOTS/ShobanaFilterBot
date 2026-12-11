@@ -41,6 +41,39 @@ Indexed mode searches **analyzed filename tokens** with all query terms required
 
 ## The MongoDB text index (on by default, no migration)
 
+Matching `file_name` with an unanchored, case-insensitive regex is the slow path: no ordinary MongoDB index can serve it, so each uncached search scans the collection on every shard — seconds on a catalogue of millions of files, and **always** for a rare title, because a scan can only stop early when many files match.
+
+`MONGO_TEXT_SEARCH` (default `true`) lets MongoDB build and maintain a `text` index on `file_name` (`MONGO_TEXT_INDEX`, default `file_name_text`) on every media collection, and use it to find candidate documents instead of scanning.
+
+1. Nothing to set: on startup the bot *starts building* the index on every configured media collection in the background, and startup is not delayed by the build. The log shows `Building text index … on <collection> (N documents)` and, once it is usable, `Text index verified on N MongoDB media shard(s)`.
+2. Wait for every shard to report the index; until then searches keep using the regex path. Failures log `Text-index search unavailable` (or `… needs a text index named …`) at most once a minute.
+3. The admin profile line shows `backend text` with a `text Nms` span when the index answered, and `backend mongo` when the regex did.
+4. `MONGO_TEXT_SEARCH=false` returns to the regex-only path at once; nothing is deleted. The index can be dropped later from the collection's index list if its storage is wanted back.
+
+**One word at a time, on purpose.** MongoDB's `$text` operator treats a multi-word search as a **logical OR** — `salt n pepper 2011` would match every file that contains `2011`. So the index is only used for single-term searches (`kgf`, `Innale`, `2011`), where OR and AND are the same thing; multi-word searches keep the exact regex path. The bot also attaches its normal `file_name` regex to the indexed query, so the documents returned are exactly the ones the regex search would return — the index only makes finding those candidates cheaper. A query the index cannot answer, an unfinished build, a timeout or any MongoDB error falls back to the regex search.
+
+Practical effect: single-word titles get fast, multi-word searches behave exactly as before. `USE_CAPTION_FILTER` and `MONGO_TEXT_SEARCH` are mutually exclusive — with captions enabled the bot keeps the regex path, so caption matches are never lost. MongoDB text search also matches whole words, not substrings; partial titles are still handled by the regex fallback.
+
+## Search cache lifetimes
+
+Searches are cached in memory, per page. `SEARCH_CACHE_TTL` (default 60 s) is how long a page with results stays cached; inserts no longer clear those pages — only deletes do — so indexing does not turn every search into a miss. `EMPTY_SEARCH_TTL` (default 300 s) applies to pages that found nothing, which are the costly case for a rare or misspelled title: they are re-scanned on every keystroke otherwise. Empty pages are dropped on the next insert, so a file indexed a second after a failed search is found by the next search. Both settings are seconds; `0` disables caching entirely for that kind of page.
+
+## Optional: enable MongoDB Search for the media catalog
+
+This is optional. The default remains the existing MongoDB regex search (using the Rust worker when available), and PostgreSQL is unchanged. No migration or bot-managed index creation runs on startup.
+
+1. Check that every configured MongoDB media shard supports **MongoDB Search** (`$search` and `$listSearchIndexes`). In the Atlas **Search Indexes** screen (not ordinary collection indexes), create an index named `media_titles` on the configured media collection in **each** shard. Paste the [index definition](media_titles.search-index.json) into the JSON editor. A MongoDB `{file_name: 1}` or `{file_name: "text"}` index is not a MongoDB Search index.
+2. Wait for every index to be ready/queryable. Allow time and storage for the initial indexing of large catalogs. The bot needs permission to list Search indexes and read the media collection, but it does not need index-management permission for this feature.
+3. In a test deployment, set `MONGO_INDEXED_SEARCH=true`. The optional `MONGO_SEARCH_INDEX` defaults to `media_titles`; if you change the name, use the same one on every shard. Leave `USE_CAPTION_FILTER` **unset** for title-only testing. If caption matching is enabled, the bot intentionally retains the existing regex path rather than dropping caption matches.
+4. Search for common and rare titles, Malayalam titles, and a title with no matches. Compare the first page and pagination against the default mode using the same data. Check for `Indexed title search verified on … MongoDB media shard(s)` in the service logs. Measure uncached search time separately from cache hits; this feature targets the work MongoDB does to find matches, not Telegram delivery latency.
+5. To return to the old behavior, set `MONGO_INDEXED_SEARCH=false` or remove it and redeploy. You do not need to drop the index to roll back.
+
+For the text index the switch is `MONGO_TEXT_SEARCH=false`, which removes no data either: the index simply stops being used, and can be dropped later from the collection's index list if the storage is wanted back.
+
+Indexed mode searches **analyzed filename tokens** with all query terms required, then sorts by newest catalog entry. It is not a substring/regex search, so punctuation, token order, and partial titles can produce different results. Search indexes also update asynchronously; recently indexed files can take time to appear. Unsupported requests (including caption searches and very deep pages), index readiness failures, and query errors fall back to the existing path across all shards. A successful indexed query with **zero matches** does not fall back to a costly regex scan.
+
+## The MongoDB text index (on by default, no migration)
+
 Matching `file_name` with an unanchored, case-insensitive regex is the slow path: no ordinary MongoDB index can serve it, so each uncached search scans the collection on every shard — seconds on a catalogue of millions of files, and **always** for a rare title, because a scan can only stop early when many files match. `MONGO_TEXT_SEARCH` (default `true`) lets MongoDB build and maintain a `text` index on `file_name` and answer searches from it instead.
 
 1. Nothing to set: on startup the bot *starts building* the index (`MONGO_TEXT_INDEX`, default `file_name_text`) on every configured media collection in the background, and startup is not delayed by the build. The log shows `Building text index … on <collection> (N documents)` and, once it is usable, `Text index verified on N MongoDB media shard(s)`.
