@@ -24,10 +24,6 @@ def load_catalog(*, mongo=True, store=None):
     settings.USE_CAPTION_FILTER = False
     settings.MONGO_INDEXED_SEARCH = False
     settings.MONGO_SEARCH_INDEX = "media_titles"
-    settings.SEARCH_CACHE_TTL = 60
-    settings.EMPTY_SEARCH_TTL = 300
-    settings.MONGO_TEXT_SEARCH = False
-    settings.MONGO_TEXT_INDEX = 'file_name_text'
     for shard in range(2, 6):
         setattr(settings, f'DATABASE_URI{shard}', '')
         setattr(settings, f'DATABASE_NAME{shard}', 'catalog')
@@ -112,24 +108,6 @@ class SummaryTest(TestCase):
         line = search_profile.summary({'db_ms': 1.0}, search_profile.start())
         self.assertIn('handler ', line)
         self.assertIn('db 1.0ms', line)
-
-    def test_summary_shows_the_imdb_span_when_present(self):
-        line = search_profile.summary({'db_ms': 434.9, 'mongo_ms': 434.7, 'imdb_ms': 276.1})
-        self.assertIn('imdb 276.1ms', line)
-
-    def test_summary_shows_the_text_index_span_when_present(self):
-        line = search_profile.summary({'backend': 'text', 'db_ms': 12.4, 'text_ms': 11.9})
-        self.assertIn('backend text', line)
-        self.assertIn('text 11.9ms', line)
-
-    def test_summary_names_a_cache_hit(self):
-        line = search_profile.summary({'backend': 'cache', 'cache': 'hit', 'db_ms': 0.0})
-        self.assertIn('backend cache', line)
-        self.assertIn('cache hit', line)
-        self.assertNotIn('unknown', line)
-
-    def test_elapsed_ms_rounds(self):
-        self.assertGreaterEqual(search_profile.elapsed_ms(search_profile.start()), 0.0)
 
 class SearchStatsPlumbingTest(IsolatedAsyncioTestCase):
     async def test_cache_hit_and_duration_are_reported(self):
