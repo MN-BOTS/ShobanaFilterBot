@@ -900,6 +900,7 @@ async def auto_filter(client, msg, spoll=False):
             files, offset, total_results, search_time = await get_search_results(
                 search.lower(), offset=0, filter=True, fast=True, return_time=True, stats=search_stats
             )
+            search_profile.log(message.from_user, search.lower(), search_stats, search_started, len(files))
             if not files:
                 if settings["spell_check"]:
                     return await advantage_spell_chok(client, msg)
@@ -930,12 +931,7 @@ async def auto_filter(client, msg, spoll=False):
     else:
         btn.append([InlineKeyboardButton(text="📃 1/1", callback_data="pages")])
 
-    imdb_started = search_profile.start()
     imdb = await get_poster(search, file=(files[0]).file_name) if settings["imdb"] else None
-    if search_stats is not None:
-        if settings["imdb"]:
-            search_stats["imdb_ms"] = search_profile.elapsed_ms(imdb_started)
-        search_profile.log(message.from_user, search, search_stats, search_started, len(files))
     TEMPLATE = settings['template']
     if imdb:
         cap = TEMPLATE.format(

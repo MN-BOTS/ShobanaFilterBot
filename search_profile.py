@@ -10,8 +10,7 @@ allocation, no timing, no logging.
 Example line produced for an admin::
 
     Search profile (admin 123): q='kgf 2' results=10 handler=143ms db=118.4ms
-    backend=mongo cache=miss filter=1.2ms rust=0.3ms text=0.0ms mongo=110.5ms
-    atlas=0.0ms sql=0.0ms
+    backend=mongo cache=miss filter=1.2ms rust=0.3ms mongo=110.5ms atlas=0.0ms sql=0.0ms
 """
 
 from __future__ import annotations
@@ -42,11 +41,6 @@ def start() -> float:
     return time.perf_counter()
 
 
-def elapsed_ms(started_at: float) -> float:
-    """Milliseconds since ``start()``, rounded for the log/summary."""
-    return round((time.perf_counter() - started_at) * 1000, 1)
-
-
 def log(
     user: Any,
     query: str,
@@ -59,8 +53,7 @@ def log(
         return
     search_logger.info(
         "Search profile (admin %s): q=%r results=%s handler=%.0fms db=%.1fms "
-        "backend=%s cache=%s filter=%.1fms rust=%.1fms text=%.1fms mongo=%.1fms "
-        "atlas=%.1fms sql=%.1fms",
+        "backend=%s cache=%s filter=%.1fms rust=%.1fms mongo=%.1fms atlas=%.1fms sql=%.1fms",
         getattr(user, "id", None),
         query,
         result_count,
@@ -70,7 +63,6 @@ def log(
         stats.get("cache", "unknown"),
         stats.get("filter_ms", 0.0),
         stats.get("rust_ms", 0.0),
-        stats.get("text_ms", 0.0),
         stats.get("mongo_ms", 0.0),
         stats.get("atlas_ms", 0.0),
         stats.get("sql_ms", 0.0),
@@ -92,7 +84,7 @@ def summary(stats: Optional[Dict[str, Any]], started_at: Optional[float] = None)
     parts.append(f"db {stats.get('db_ms', 0.0):.1f}ms")
     parts.append(f"backend {stats.get('backend', 'unknown')}")
     parts.append(f"cache {stats.get('cache', 'unknown')}")
-    for stage in ("filter", "rust", "text", "mongo", "atlas", "sql", "imdb"):
+    for stage in ("filter", "rust", "mongo", "atlas", "sql"):
         value = stats.get(f"{stage}_ms") or 0.0
         if value:
             parts.append(f"{stage} {value:.1f}ms")
