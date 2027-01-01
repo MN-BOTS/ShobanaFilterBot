@@ -2,10 +2,15 @@
 #  @MrMNTG @MusammilN
 #please give credits https://github.com/MN-BOTS/ShobanaFilterBot
 import asyncio
+import time
 from datetime import datetime
 
 from database.mongo_clients import mongo_client
 from sqlalchemy import text
+
+# Short-lived in-process cache for user-existence checks. Writers update or
+# invalidate their own entry, so the TTL only bounds a missed invalidation.
+USER_EXISTS_TTL = 60.0
 
 from info import (
     DATABASE_NAME,
@@ -66,6 +71,8 @@ class Database:
                 client = mongo_client(key[0])
                 self._mongo_dbs.append(client[key[1]])
 
+        # id -> monotonic expiry timestamp. Shared by both backends.
+        self._user_exists_cache = {}
 
     async def ensure_indexes(self):
         if not self.use_mongo:
@@ -94,18 +101,48 @@ class Database:
                 {'$setOnInsert': self.new_user(int(id), name)},
                 upsert=True,
             )
+            self._user_exists_cache[int(id)] = time.monotonic() + USER_EXISTS_TTL
             return
         with store.begin() as conn:
             exists = conn.execute(text("SELECT 1 FROM users WHERE id=:id"), {"id": int(id)}).first()
             if not exists:
                 conn.execute(text("INSERT INTO users(id, name) VALUES (:id, :name)"), {"id": int(id), "name": name})
+        self._user_exists_cache[int(id)] = time.monotonic() + USER_EXISTS_TTL
 
     async def is_user_exist(self, id):
+        uid = int(id)
+        cached_at = self._user_exists_cache.get(uid)
+        now = time.monotonic()
+        if cached_at is not None:
+            if cached_at >= now:
+                return True
+            self._user_exists_cache.pop(uid, None)
+
         if self.use_mongo:
-            return bool(await self.col.find_one({'id': int(id)}))
-        with store.begin() as conn:
-            row = conn.execute(text("SELECT 1 FROM users WHERE id=:id"), {"id": int(id)}).first()
-            return bool(row)
+            exists = bool(await self.col.find_one({'id': uid}))
+        else:
+            with store.begin() as conn:
+                row = conn.execute(text("SELECT 1 FROM users WHERE id=:id"), {"id": uid}).first()
+                exists = bool(row)
+
+        if exists:
+            self._user_exists_cache[uid] = now + USER_EXISTS_TTL
+            self._prune_cache(self._user_exists_cache, now)
+        return exists
+
+    @staticmethod
+    def _prune_cache(cache, now, max_size=4096):
+        if len(cache) < max_size:
+            return
+        stale = []
+        for key, value in cache.items():
+            expires_at = value[0] if isinstance(value, tuple) else value
+            if expires_at < now:
+                stale.append(key)
+        for key in stale:
+            cache.pop(key, None)
+        while len(cache) >= max_size:
+            cache.pop(next(iter(cache)), None)
 
     async def total_users_count(self):
         if self.use_mongo:
@@ -159,9 +196,11 @@ class Database:
     async def delete_user(self, user_id):
         if self.use_mongo:
             await self.col.delete_many({'id': int(user_id)})
+            self._user_exists_cache.pop(int(user_id), None)
             return
         with store.begin() as conn:
             conn.execute(text("DELETE FROM users WHERE id=:id"), {"id": int(user_id)})
+        self._user_exists_cache.pop(int(user_id), None)
 
     async def get_banned(self):
         if self.use_mongo:
@@ -408,6 +447,104 @@ class Database:
             row = conn.execute(text("SELECT value_json FROM config_data WHERE key_name='update_chat_ids'"))
             return store.from_json(row.scalar(), [])
 
+    async def set_copy_job(self, job: dict):
+        """Remember how far a /migrate copy got, so a restart continues it.
+
+        Only a copy in progress is stored, and it is deleted the moment the copy
+        finishes: the bot keeps no list of databases of its own.
+        """
+        if self.use_mongo:
+            await self.config.update_one({"_id": "migrate_job"},
+                                         {"$set": {"value": dict(job)}}, upsert=True)
+            return
+        with store.begin() as conn:
+            exists = conn.execute(text("SELECT 1 FROM config_data WHERE key_name='migrate_job'"), {}).first()
+            if exists:
+                conn.execute(text("UPDATE config_data SET value_json=:value WHERE key_name='migrate_job'"),
+                             {"value": store.to_json(dict(job))})
+            else:
+                conn.execute(text("INSERT INTO config_data(key_name, value_json) VALUES ('migrate_job', :value)"),
+                             {"value": store.to_json(dict(job))})
+
+    async def get_copy_job(self):
+        """The unfinished /migrate copy, or ``None``."""
+        if self.use_mongo:
+            doc = await self.config.find_one({"_id": "migrate_job"})
+            return dict(doc.get("value") or {}) or None if doc else None
+        with store.begin() as conn:
+            row = conn.execute(text("SELECT value_json FROM config_data WHERE key_name='migrate_job'"))
+            return store.from_json(row.scalar(), None)
+
+    async def clear_copy_job(self):
+        if self.use_mongo:
+            await self.config.delete_one({"_id": "migrate_job"})
+            return
+        with store.begin() as conn:
+            conn.execute(text("DELETE FROM config_data WHERE key_name='migrate_job'"))
+
+    async def set_runtime_config(self, values: dict):
+        """Persist the admin panel's runtime settings so a restart keeps them."""
+        if self.use_mongo:
+            await self.config.update_one({"_id": "runtime_config"},
+                                         {"$set": {"value": dict(values)}}, upsert=True)
+            return
+        with store.begin() as conn:
+            payload = store.to_json(dict(values))
+            if conn.execute(text("SELECT 1 FROM config_data WHERE key_name='runtime_config'"), {}).first():
+                conn.execute(text("UPDATE config_data SET value_json=:v WHERE key_name='runtime_config'"),
+                             {"v": payload})
+            else:
+                conn.execute(text("INSERT INTO config_data(key_name, value_json) VALUES ('runtime_config', :v)"),
+                             {"v": payload})
+
+    async def get_runtime_config(self) -> dict:
+        if self.use_mongo:
+            doc = await self.config.find_one({"_id": "runtime_config"})
+            return dict(doc.get("value", {})) if doc else {}
+        with store.begin() as conn:
+            row = conn.execute(text("SELECT value_json FROM config_data WHERE key_name='runtime_config'"))
+            return store.from_json(row.scalar(), {}) or {}
+
+    async def add_pending_update(self, file_name: str):
+        """Remember a file whose channel post has not been sent yet."""
+        if self.use_mongo:
+            await self.config.update_one(
+                {"_id": "pending_updates"},
+                {"$addToSet": {"value": file_name}},
+                upsert=True,
+            )
+            return
+        with store.begin() as conn:
+            row = conn.execute(text("SELECT value_json FROM config_data WHERE key_name='pending_updates'"))
+            names = store.from_json(row.scalar(), []) or []
+            if file_name not in names:
+                names.append(file_name)
+                if conn.execute(text("SELECT 1 FROM config_data WHERE key_name='pending_updates'"), {}).first():
+                    conn.execute(text("UPDATE config_data SET value_json=:v WHERE key_name='pending_updates'"),
+                                 {"v": store.to_json(names[-200:])})
+                else:
+                    conn.execute(text("INSERT INTO config_data(key_name, value_json) VALUES ('pending_updates', :v)"),
+                                 {"v": store.to_json(names[-200:])})
+
+    async def remove_pending_update(self, file_name: str):
+        if self.use_mongo:
+            await self.config.update_one({"_id": "pending_updates"},
+                                         {"$pull": {"value": file_name}})
+            return
+        with store.begin() as conn:
+            row = conn.execute(text("SELECT value_json FROM config_data WHERE key_name='pending_updates'"))
+            names = [n for n in (store.from_json(row.scalar(), []) or []) if n != file_name]
+            conn.execute(text("UPDATE config_data SET value_json=:v WHERE key_name='pending_updates'"),
+                         {"v": store.to_json(names)})
+
+    async def get_pending_updates(self) -> list[str]:
+        if self.use_mongo:
+            doc = await self.config.find_one({"_id": "pending_updates"})
+            return list(doc.get("value", [])) if doc else []
+        with store.begin() as conn:
+            row = conn.execute(text("SELECT value_json FROM config_data WHERE key_name='pending_updates'"))
+            return store.from_json(row.scalar(), []) or []
+
     async def set_new_updates_enabled(self, enabled: bool):
         if self.use_mongo:
             await self.config.update_one({"_id": "new_updates_enabled"}, {"$set": {"value": bool(enabled)}}, upsert=True)
@@ -452,6 +589,24 @@ class Database:
     async def clear_daily_added(self):
         if self.use_mongo:
             await self.config.update_one({"_id": "daily_added"}, {"$set": {"items": []}}, upsert=True)
+
+    # OTT-list novelty snapshot: entries are "YYYY-MM-DD|<daily entry>"
+    # recorded only for announcements that passed the catalog check at
+    # announcement time (see plugins/new_updates.py). Mirrors daily_added.
+    async def add_ott_added(self, title: str):
+        if self.use_mongo:
+            await self.config.update_one({"_id": "ott_added"}, {"$push": {"items": title}}, upsert=True)
+            return
+
+    async def get_ott_added(self):
+        if self.use_mongo:
+            doc = await self.config.find_one({"_id": "ott_added"})
+            return doc.get("items", []) if doc else []
+        return []
+
+    async def clear_ott_added(self):
+        if self.use_mongo:
+            await self.config.update_one({"_id": "ott_added"}, {"$set": {"items": []}}, upsert=True)
 
     async def mark_daily_summary_done(self, day_key: str):
         if self.use_mongo:

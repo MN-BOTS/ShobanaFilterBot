@@ -38,6 +38,9 @@ class SendJob:
     last_id: str = ''
     position: int = 0
     identities: tuple = ()
+    elapsed: int = 0  # Seconds sent before this run, from the checkpoint.
+    started: float | None = None
+    notice: str = ''
 
 
 def _parse(command):
@@ -73,19 +76,46 @@ def _controls(job, *, confirm=False, stop=False):
     return InlineKeyboardMarkup([row])
 
 
+def _elapsed(job):
+    return int(job.elapsed + (time.monotonic() - job.started if job.started else 0))
+
+
 def _stats(job):
     per_channel = '\n'.join(f'{chat}: {job.counts.get(chat, 0)} sent' + (f' / {limit}' if limit else '')
                             for chat, limit in job.targets)
     return (f'State: {job.phase}\nFiles attempted: {job.attempted}'
             f'{" / " + str(job.limit) if job.limit else ""}\nSent: {job.sent}\nFailed: {job.failed}\n'
-            f'Elapsed: {int(time.monotonic() - job.created)}s\n{per_channel}'
+            f'Elapsed: {_elapsed(job)}s\n{per_channel}'
+            + (f'\nNote: {job.notice}' if job.notice else '')
             + (f'\nNote: {job.errors}' if job.errors else '')
-            + '\nProgress is saved after each attempt. After a restart use /mongo resume; a crash may repost the last file.')
+            + '\nProgress is saved after each attempt, and a restart resumes it automatically; a crash may repost the last file.')
 
 
 def _checkpoint_collection():
+    """Kept in the bot's own database, so moving the catalog between media
+    databases never loses a paused /mongo job."""
+    from database.users_chats_db import db
+
+    if getattr(db, 'use_mongo', False):
+        return db.db['mongo_send_jobs']
     collections = mongo_maintenance_collections()
     return collections[0].database['mongo_send_jobs']
+
+
+async def _load_checkpoint():
+    """The active job, from the bot database or a checkpoint written before the
+    move to it."""
+    doc = await _checkpoint_collection().find_one({'_id': 'active'})
+    if doc:
+        return doc
+    try:
+        legacy = mongo_maintenance_collections()[0].database['mongo_send_jobs']
+        doc = await legacy.find_one({'_id': 'active'})
+        if doc:
+            await _checkpoint_collection().update_one({'_id': 'active'}, {'$set': doc}, upsert=True)
+    except Exception:
+        logger.exception('Could not read the legacy /mongo checkpoint')
+    return doc
 
 
 async def _save_checkpoint(job):
@@ -95,7 +125,7 @@ async def _save_checkpoint(job):
         'sent': job.sent, 'failed': job.failed,
         'counts': {str(k): v for k, v in job.counts.items()},
         'last_id': job.last_id, 'position': job.position,
-        'identities': list(job.identities),
+        'identities': list(job.identities), 'elapsed': _elapsed(job),
     }
     await _checkpoint_collection().update_one({'_id': 'active'}, {'$set': doc}, upsert=True)
 
@@ -110,19 +140,20 @@ def _restore(doc):
     job.last_id = doc.get('last_id', '')
     job.position = doc.get('position', 0)
     job.identities = tuple(doc.get('identities', ()))
+    job.elapsed = int(doc.get('elapsed', 0))
     return job
 
 
 @Client.on_message(filters.command('mongo') & filters.private & filters.incoming & _admins)
 async def start_mongo_send(client, message):
-    global _job
+    global _job, _task
     if _job and (_job.phase in ('running', 'stopping') or
                  (_job.phase == 'awaiting confirmation' and time.monotonic() - _job.created < 600)):
         return await message.reply_text('A /mongo job or preview is already active.', reply_markup=_controls(_job, stop=_job.phase == 'running'))
     if not mongo_maintenance_collections():
         return await message.reply_text('/mongo requires a MongoDB catalog.')
     try:
-        checkpoint = await _checkpoint_collection().find_one({'_id': 'active'})
+        checkpoint = await _load_checkpoint()
     except Exception:
         logger.exception('Could not load /mongo checkpoint')
         return await message.reply_text('Could not read the /mongo checkpoint. Check the database and logs.')
@@ -131,11 +162,27 @@ async def start_mongo_send(client, message):
             return await message.reply_text('Another admin owns an unfinished /mongo job. Ask that admin to resume or discard it.')
         if message.command[1:] == ['discard']:
             await _checkpoint_collection().delete_one({'_id': 'active'})
-            return await message.reply_text('Saved /mongo progress discarded. Previously sent posts were not deleted.')
-        if message.command[1:] != ['resume']:
-            return await message.reply_text('An unfinished /mongo checkpoint exists. Use /mongo resume or /mongo discard first.')
+            _job = None
+            return await message.reply_text(
+                'Saved /mongo progress discarded; the next job starts from the first '
+                'file. Previously sent posts were not deleted.')
+        if message.command[1:] == ['resume']:
+            # Resuming is already an explicit choice: continue at once instead of
+            # asking for a second confirmation.
+            _job = _restore(checkpoint)
+            _job.phase = 'running'
+            _job.errors = ''
+            reply = await message.reply_text(
+                '▶️ Continuing after the last sent file. Tap Stop to end the job.\n'
+                + _stats(_job), reply_markup=_controls(_job, stop=True))
+            _task = asyncio.create_task(_send(client, reply, _job))
+            return
+        if message.command[1:] != []:
+            return await message.reply_text(
+                'An unfinished /mongo checkpoint exists. Use /mongo resume to continue '
+                'it, or /mongo discard to start again from the first file.')
         _job = _restore(checkpoint)
-        label = 'Resume preview: the last sent file might be reposted if a crash interrupted checkpoint saving.'
+        label = 'Preview: this unfinished job would continue after the last sent file.'
     else:
         if message.command[1:] in (['resume'], ['discard']):
             return await message.reply_text('There is no unfinished /mongo checkpoint to resume or discard.')
@@ -157,16 +204,54 @@ async def _wait(job, seconds):
         return
 
 
+async def _position_holds(collections, last_id):
+    """True when the catalog still has a file at or after the saved position.
+
+    The position is a keyset cursor on `_id`, so it survives files being moved
+    between databases: only an emptied catalog makes it meaningless.
+    """
+    try:
+        found = await asyncio.gather(*[
+            col.find_one({'_id': {'$gte': last_id}}, {'_id': 1}) for col in collections])
+    except Exception:
+        logger.exception('Could not check the saved /mongo position')
+        return True  # Never refuse a resume because the check itself failed.
+    return any(row is not None for row in found)
+
+
+async def _nothing():
+    return
+    yield  # pragma: no cover - an empty async stream
+
+
+def _reorganisation(job, identities):
+    """Say it out loud when the catalog was rebalanced under the job."""
+    if not job.identities or set(job.identities) == set(identities):
+        return ''
+    added = len(set(identities) - set(job.identities))
+    gone = len(set(job.identities) - set(identities))
+    return (f'The catalog now spans {len(identities)} database(s) '
+            f'({added} added, {gone} gone) and the copy continued after the last '
+            'sent file.')
+
+
 async def _send(client, message, job):
     try:
         collections = primary_collections(mongo_maintenance_collections())
         identities = await collection_ids(collections)
-        if job.identities and job.identities != identities:
-            raise ValueError('Catalog collections changed since the checkpoint; do not resume this job.')
+        # Databases may be added, rebalanced or renamed between runs. The saved
+        # position is an `_id` cursor, so it stays valid across a move; only say
+        # what changed instead of calling the job untrustworthy.
+        job.notice = _reorganisation(job, identities)
         job.identities = identities
+        job.started = time.monotonic()
         await _save_checkpoint(job)
         consecutive_errors = 0
-        async for row in iter_unique_catalog(collections, after=job.last_id):
+        stream = iter_unique_catalog(collections, after=job.last_id)
+        if job.last_id and not await _position_holds(collections, job.last_id):
+            job.errors = 'The catalog ended before the saved position: nothing left to send.'
+            stream = _nothing()
+        async for row in stream:
             if job.stop.is_set() or (job.limit is not None and job.attempted >= job.limit):
                 break
             previous_position = job.position
@@ -209,12 +294,23 @@ async def _send(client, message, job):
             await _save_checkpoint(job)
             await _wait(job, _SEND_INTERVAL)
         job.phase = 'stopped' if job.stop.is_set() else 'complete'
+        job.elapsed = _elapsed(job)
+        job.started = None
         await _save_checkpoint(job)
     except Exception as error:
         logger.exception('/mongo job failed')
         job.phase = 'failed'
+        job.elapsed = _elapsed(job)
+        job.started = None
         job.errors = str(error) if isinstance(error, ValueError) else 'Database or Telegram error; see service logs. Resume may repost the last file.'
         # Do not overwrite the last durable checkpoint after an uncertain write.
+    if message is None:
+        # Started by the automatic resume, not by an admin: report to the owner.
+        try:
+            await client.send_message(job.owner, _stats(job))
+        except Exception:
+            logger.exception('Could not report /mongo completion to the owner')
+        return
     try:
         await message.edit_text(_stats(job), reply_markup=_controls(job))
     except Exception:
@@ -251,3 +347,40 @@ async def handle_mongo_callback(client, query):
         await query.message.edit_text(_stats(job), reply_markup=_controls(job, stop=True))
     finally:
         _task = asyncio.create_task(_send(client, query.message, job))
+
+
+async def auto_resume(client):
+    """Continue an unfinished /mongo job after a restart.
+
+    The checkpoint already survives restarts; what was missing is someone to
+    start it again. The job picks up at the last saved file and reports to
+    whoever started it. A catalog that was rebalanced meanwhile is not a reason
+    to refuse: the position is an `_id` cursor and the copy says what changed.
+    """
+    global _job, _task
+    if _job and _job.phase in ('running', 'stopping'):
+        return
+    try:
+        collections = mongo_maintenance_collections()
+        if not collections:
+            return
+        doc = await _checkpoint_collection().find_one({'_id': 'active'})
+    except Exception:
+        logger.exception('Could not read the /mongo checkpoint at startup')
+        return
+    if not doc or doc.get('phase') not in ('running', 'stopping'):
+        return
+    job = _restore(doc)
+    job.phase = 'running'
+    _job = job
+    logger.info('Resuming the /mongo job after restart (%d attempted)', job.attempted)
+    _task = asyncio.create_task(_send(client, None, job))
+    try:
+        limit = f' / {job.limit}' if job.limit else ''
+        await client.send_message(
+            job.owner,
+            f'▶️ Resumed your /mongo job after the restart: '
+            f'{job.attempted}{limit} files already attempted. Send /mongo stop to end it.',
+        )
+    except Exception:
+        logger.exception('Could not tell the owner about the resumed /mongo job')

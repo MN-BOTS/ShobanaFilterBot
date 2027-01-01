@@ -39,7 +39,7 @@ async def answer(bot, query):
             await query.answer(
                 results=[],
                 cache_time=0,
-                switch_pm_text="📢 Please join the updates channel to use this bot",
+                switch_pm_text="📩 Request to Join to use this bot",
                 switch_pm_parameter="subscribe"
             )
         else:

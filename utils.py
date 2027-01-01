@@ -1,16 +1,20 @@
 #  @MrMNTG @MusammilN
 #please give credits https://github.com/MN-BOTS/ShobanaFilterBot
 
+import html
 import logging
+import time
+import unicodedata
+from collections import OrderedDict
 from pyrogram.errors import InputUserDeactivated, UserNotParticipant, FloodWait, UserIsBlocked, PeerIdInvalid
 from info import LONG_IMDB_DESCRIPTION, MAX_LIST_ELM
 import asyncio
-from pyrogram.types import Message, InlineKeyboardButton
+from pyrogram.types import Message, InlineKeyboardButton, InlineKeyboardMarkup
 from pyrogram import enums
 from typing import Union
 import re
 import os
-from datetime import datetime
+from datetime import datetime, date as _date
 from typing import List, Optional
 from database.users_chats_db import db
 from bs4 import BeautifulSoup
@@ -48,14 +52,351 @@ class temp(object):
     U_NAME = None
     B_NAME = None
     SETTINGS = {}
+    # BotFather Group Privacy state, filled from get_me() at startup:
+    # True = privacy OFF, Telegram delivers every group message (plain-text
+    # search works for non-admin bots, like CMTsearchbot). False = privacy ON.
+    # None = unknown (not fetched yet, or the fork does not expose it).
+    CAN_READ_ALL_GROUP_MESSAGES = None
 
 #  @MrMNTG @MusammilN
 #please give credits https://github.com/MN-BOTS/ShobanaFilterBot
 from pyrogram.enums import ChatMemberStatus
+
+try:
+    from pyrogram.enums import ButtonStyle
+except Exception:  # older forks / test stubs without button styles
+    ButtonStyle = None
+
 from database.users_chats_db import db
 from info import RANDOM_FSUB, REQUEST_FSUB_MODE
 
 JOIN_REQUEST_USERS = {}
+
+_BACKGROUND_TASKS = set()
+
+
+def run_in_background(coro):
+    """Schedule a coroutine without making the caller wait for it.
+
+    Used for log-channel notices and other side effects that must not sit in
+    front of a user-visible reply.
+    """
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_discard_background_task)
+
+
+def _discard_background_task(task):
+    _BACKGROUND_TASKS.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.error("Background task failed: %s", exc, exc_info=exc)
+
+
+_BUTTON_STYLE_VALUES = {
+    name: (getattr(ButtonStyle, name, None) if ButtonStyle is not None else None)
+    for name in ("PRIMARY", "SUCCESS", "DANGER", "DEFAULT")
+}
+
+
+def styled_button(text, *, url=None, callback_data=None, style=None):
+    """Inline button with optional Telegram colour style (blue/green/red).
+
+    Falls back to a plain button on forks without style support.
+    """
+    kwargs = {}
+    if url is not None:
+        kwargs["url"] = url
+    if callback_data is not None:
+        kwargs["callback_data"] = callback_data
+    if style:
+        style_value = _BUTTON_STYLE_VALUES.get(str(style).upper()) or style
+        try:
+            return InlineKeyboardButton(text, style=style_value, **kwargs)
+        except TypeError:
+            pass
+    return InlineKeyboardButton(text, **kwargs)
+
+
+def normalize_search_query(text):
+    """Strip special symbols from a search query so punctuation never blocks
+    a match: ``O.M: Operation Mole`` and ``O M Operation Mole`` (how the file
+    is saved) become the same query, ``#Kannada`` becomes ``Kannada``, and
+    ``@user`` becomes ``user``. Unicode letters/digits are kept; every
+    symbol/underscore becomes a space and whitespace is collapsed."""
+    if not text:
+        return ""
+    kept = []
+    for char in str(text):
+        if char == "_":
+            kept.append(" ")
+            continue
+        # Keep letters/numbers/combining marks (Malayalam vowel signs and
+        # virama are category M, not \w — a [^\w] regex would split words).
+        if unicodedata.category(char)[0] in ("L", "N", "M") or char.isspace():
+            kept.append(char)
+        else:
+            kept.append(" ")
+    return re.sub(r"\s+", " ", "".join(kept)).strip()
+
+
+def imdb_year_release_date(imdb):
+    """Pull ``(year, release_date)`` out of a ``get_poster()`` dict.
+
+    ``release_date`` may arrive as ``YYYY-MM-DD``, ``DD Mon YYYY`` /
+    ``DD Month YYYY``, a bare year, or ``"N/A"`` — all handled. Returns
+    ``(None, None)`` for missing/non-dict input.
+    """
+    if not isinstance(imdb, dict):
+        return None, None
+    release = None
+    raw_release = str(imdb.get("release_date") or "").strip()
+    match = re.match(r"(\d{4})-(\d{2})-(\d{2})", raw_release)
+    if match:
+        try:
+            release = _date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        except ValueError:
+            release = None
+    if release is None:
+        for fmt in ("%d %b %Y", "%d %B %Y", "%Y-%m-%d"):
+            try:
+                release = datetime.strptime(raw_release, fmt).date()
+                break
+            except (TypeError, ValueError):
+                continue
+    year = None
+    year_match = re.search(r"\b(19\d{2}|20\d{2})\b", str(imdb.get("year") or ""))
+    if year_match:
+        year = int(year_match.group(1))
+    if year is None and release is not None:
+        year = release.year
+    if year is None:
+        year_match = re.search(r"\b(19\d{2}|20\d{2})\b", raw_release)
+        if year_match:
+            year = int(year_match.group(1))
+    return year, release
+
+
+def strip_bot_mention(text, bot_name=None):
+    """Remove a leading ``@BotUsername`` mention from a group search query.
+
+    The primary CMT-style mode needs no mention at all: with BotFather Group
+    Privacy OFF Telegram delivers plain group text (``Kgf``) to a non-admin
+    bot. This only cleans up the fallback case where a user still writes
+    ``@ShobanaFilterBot Kgf`` — searching for the literal mention would
+    otherwise find nothing.
+    """
+    if not text:
+        return text
+    cleaned = str(text).strip()
+    name = (bot_name if bot_name is not None else temp.U_NAME or '').lstrip('@').lower()
+    while cleaned.startswith('@'):
+        parts = cleaned.split(None, 1)
+        token = parts[0][1:].lower()
+        if name and token != name:
+            break
+        cleaned = parts[1].strip() if len(parts) > 1 else ''
+    return cleaned
+
+
+def group_plain_text_status(can_read_all=None, is_admin=None):
+    """Can Telegram deliver plain group text to this bot in a group?
+
+    Returns ``"ready"`` when plain-text search (just type the movie name,
+    no command/mention/admin) will work, ``"privacy_on"`` when it will NOT
+    arrive (privacy ON and bot not admin), and ``"unknown"`` when neither
+    fact is known yet.
+    """
+    if can_read_all is True:
+        return "ready"
+    if is_admin is True:
+        return "ready"
+    if can_read_all is False and is_admin is False:
+        return "privacy_on"
+    return "unknown"
+
+
+def group_setup_notice(can_read_all=None, is_admin=None):
+    """HTML notice appended to the group ``/start`` reply.
+
+    Tells the group (and especially its admins/owner) whether plain-text
+    movie search works here as-is, or what the bot owner must change in
+    BotFather to get CMT-style behaviour without making the bot admin.
+    """
+    status = group_plain_text_status(can_read_all, is_admin)
+    if status == "ready":
+        return (
+            "<blockquote>✅ <b>Group search ready — no admin needed.</b>\n"
+            "Just type a movie or series name (e.g. <code>Aot</code>, "
+            "<code>Kgf 2026</code>) and results will appear here.\n"
+            "No command or @mention needed.</blockquote>"
+        )
+    if status == "privacy_on":
+        return (
+            "<blockquote>⚠️ <b>Plain-text search is not active in this group yet.</b>\n"
+            "Telegram is not sending normal messages (like <code>Kgf</code>) to me "
+            "because my BotFather <b>Group Privacy</b> is ON and I am not an admin here.\n"
+            "<b>Bot owner fix:</b> @BotFather → <code>/setprivacy</code> → "
+            "<b>Disable</b> (or /mybots → Bot Settings → Group Privacy → Turn off), "
+            "then <b>remove me from this group and add me again</b> — existing groups "
+            "keep the old setting until I rejoin.\n"
+            "After that, users just type the movie name — no command and no admin needed. "
+            "(Making me admin here also works.)</blockquote>"
+        )
+    return (
+        "<blockquote>💡 <b>Group search:</b> just type a movie or series name "
+        "(e.g. <code>Aot</code>, <code>Kgf 2026</code>) and results will appear here — "
+        "no command needed. If I don't reply, the bot owner should turn OFF "
+        "Group Privacy in @BotFather and re-add me to the group.</blockquote>"
+    )
+
+
+def download_now_url(title, bot_name=None):
+    """Bot search deep link for a title — the same ``mntgx_`` link the
+    ``⬇️ Download`` button on new-update cards uses
+    (``https://t.me/<bot>?start=mntgx_<title>``; ``/start`` turns it back
+    into a catalog search in PM). Returns ``None`` without a bot username
+    or a usable title key."""
+    name = (bot_name if bot_name is not None else temp.U_NAME or "").lstrip("@")
+    key = re.sub(r"[^a-zA-Z0-9_]+", "_", str(title or "")).strip("_")[:50]
+    if not name or not key:
+        return None
+    return f"https://t.me/{name}?start=mntgx_{key}"
+
+
+def shorten_button_label(text, limit=42, tail=12):
+    """Shorten a long inline-button label in the middle: keep the head,
+    an ellipsis, and the tail (where quality/language/year usually sit in
+    raw filenames). Telegram buttons cannot scroll/marquee natively —
+    animating them would need constant message edits (slow, flood-prone) —
+    so a readable shortened label is the zero-cost alternative."""
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    tail = max(0, min(int(tail or 0), limit - 1))
+    head_len = limit - tail - 1  # 1 char for the ellipsis
+    head = cleaned[:head_len].rstrip()
+    # Prefer a word boundary in the head when one is reasonably close.
+    if " " in head and len(head) > head_len * 0.6:
+        head = head.rsplit(" ", 1)[0]
+    if tail:
+        return f"{head}…{cleaned[-tail:].lstrip()}"
+    return f"{head}…"
+
+
+def today_release_title(entry):
+    """Clean display title from one ``db.get_daily_added()`` entry.
+
+    Handles every stored format (see plugins/new_updates.py):
+    ``🎬 <b>Title (2026)</b> — Malayalam | 1080P``, ``##SERIES##...##TITLE##X``,
+    a plain display name, and raw filenames (``Title.2026.1080p...``).
+    OTT-list entries carry a ``YYYY-MM-DD|`` announcement-date prefix
+    (see ``db.add_ott_added`` usage in new_updates) which is stripped here.
+    Returns ``None`` for empty/unparseable entries.
+    """
+    if entry is None:
+        return None
+    text = str(entry).strip()
+    if not text:
+        return None
+    text = re.sub(r"^\d{4}-\d{2}-\d{2}\|", "", text)
+    if text.startswith("##SERIES##"):
+        marker = "##TITLE##"
+        if marker not in text:
+            return None
+        text = text.rsplit(marker, 1)[1].strip()
+    text = re.sub(r"^[🎬📺]\s*", "", text)
+    # Formatted daily lines carry extras after an em dash: "Title — Lang | HQ".
+    text = text.split(" — ")[0].strip()
+    text = html.unescape(re.sub(r"<[^>]+>", "", text))
+    text = re.sub(r"\s+", " ", text).strip(" -._•")
+    if any(sep in text for sep in "._") or re.search(
+        r"\b(1080p|720p|480p|x264|x265|webrip|hdrip)\b", text, re.I
+    ):
+        clean = re.sub(r"[._\-]+", " ", text)
+        year = re.search(r"\b(19\d{2}|20\d{2})\b", clean)
+        title = clean.split(year.group(1))[0].strip() if year else clean
+        title = re.sub(
+            r"\b(1080p|720p|480p|x264|x265|webrip|hdrip|web-dl|blu ?ray|aac|esub|mkv|mp4)\b",
+            "",
+            title,
+            flags=re.I,
+        )
+        text = re.sub(r"\s+", " ", title).strip(" -._")
+        if year and text and year.group(1) not in text:
+            text = f"{text} ({year.group(1)})"
+    return text or None
+
+
+def today_release_titles(entries, limit=8):
+    """Deduped (case-insensitive) clean titles from today's added entries."""
+    seen = set()
+    titles = []
+    for entry in entries or []:
+        title = today_release_title(entry)
+        if not title:
+            continue
+        key = title.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        titles.append(title)
+        if len(titles) >= limit:
+            break
+    return titles
+
+
+def release_title_buttons(titles, per_row=2, style="primary"):
+    """URL button rows for a list of release titles (2 per row, like the
+    reference OTT-list screenshot). Every button uses the same
+    ``mntgx_`` DownloadNow deep link as new-update cards; titles without a
+    usable link are skipped."""
+    rows = []
+    row = []
+    for title in titles or []:
+        url = download_now_url(title)
+        if not url:
+            continue
+        # Clean OTT titles: cap the label (keeping the trailing year) so
+        # big titles stay readable instead of being cut mid-word by clients.
+        label = shorten_button_label(title, limit=30, tail=8)
+        row.append(styled_button(label, url=url, style=style))
+        if len(row) >= max(1, per_row):
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return rows
+
+
+def claim_no_result_report(store, token, clicker_id):
+    """Check a no-result “Report to Admin” click against its token store.
+
+    Returns ``(status, record)`` where status is ``"not_found"`` (expired /
+    unknown token), ``"not_requester"`` (someone other than the person who
+    sent the movie query), ``"already_reported"`` (the one allowed report
+    was already used) or ``"ok"`` (this click may report — caller must then
+    call :func:`mark_no_result_reported` once admins are notified).
+    """
+    record = store.get(token) if store else None
+    if record is None:
+        return "not_found", None
+    if clicker_id != record.get("requester_id"):
+        return "not_requester", record
+    if record.get("reported"):
+        return "already_reported", record
+    return "ok", record
+
+
+def mark_no_result_reported(store, token):
+    """Burn a report token so the button is one-time-only. Returns record."""
+    record = store.get(token) if store else None
+    if record is not None:
+        record["reported"] = True
+    return record
+
 
 async def get_fixed_fsub_channels():
     if RANDOM_FSUB:
@@ -157,6 +498,73 @@ async def create_invite_links(client, *, channels=None) -> dict:
             links[channel] = link
     return links
 
+
+OTT_UPDATE_CHANNEL_LABEL = "📺 OTT Updates Channel"
+OTT_UPDATE_CHANNEL_URL = "https://t.me/+_WQ5ZtFGvJpjYzE1"
+MOVIE_GROUP_2_LABEL = "👥 Movie Group 2"
+MOVIE_GROUP_1_LABEL = "🎬 Movie Group 1"
+MOVIE_GROUP_1_URL = "https://t.me/+lDqwbJoxdv03ZDk0"
+
+
+async def get_fixed_request_group_link(client):
+    """Join-request invite link for the fixed random-FSUB group, if set."""
+    try:
+        fixed_channels = await get_fixed_fsub_channels()
+        if not fixed_channels:
+            return None
+        return await get_or_create_invite_link(
+            client,
+            int(fixed_channels[0]),
+            "random_fsub:request",
+            creates_join_request=True,
+            name="Movie Group 2",
+        )
+    except Exception:
+        logger.exception("Failed to get fixed random FSUB request group link")
+        return None
+
+
+def file_group_links_blockquote(group2_link=None) -> str:
+    lines = [f'<a href="{OTT_UPDATE_CHANNEL_URL}">📺 OTT Updates Channel</a>']
+    if group2_link:
+        lines.append(f'<a href="{group2_link}">👥 Movie Group 2</a>')
+    lines.append(f'<a href="{MOVIE_GROUP_1_URL}">🎬 Movie Group 1</a>')
+    return "<blockquote><b>🍿 Join with us</b>\n" + "\n".join(lines) + "</blockquote>"
+
+
+def append_file_group_links(caption, group2_link=None) -> str:
+    caption = caption or ""
+    if (
+        OTT_UPDATE_CHANNEL_URL in caption
+        and MOVIE_GROUP_1_URL in caption
+        and (not group2_link or group2_link in caption)
+    ):
+        return caption
+    suffix = file_group_links_blockquote(group2_link)
+    joined = f"{caption}\n\n{suffix}" if caption else suffix
+    if len(joined) <= 1024:  # Telegram media caption limit
+        return joined
+    limit = max(1024 - len(suffix) - 2, 0)
+    base = caption[:limit].rsplit("\n", 1)[0] if "\n" in caption[:limit] else caption[:limit]
+    base = re.sub(r"\s*<[^>]*$", "", base)
+    while base.count("<blockquote") > base.count("</blockquote>"):
+        idx = base.rfind("<blockquote")
+        if idx == -1:
+            break
+        base = base[:idx].rstrip()
+    return f"{base}\n\n{suffix}" if base else suffix
+
+
+def file_link_buttons(group2_link=None) -> InlineKeyboardMarkup:
+    """Colourful OTT / movie-group button rows for file-delivery messages."""
+    rows = [[styled_button(OTT_UPDATE_CHANNEL_LABEL, url=OTT_UPDATE_CHANNEL_URL, style="primary")]]
+    group_row = []
+    if group2_link:
+        group_row.append(styled_button(MOVIE_GROUP_2_LABEL, url=group2_link, style="success"))
+    group_row.append(styled_button(MOVIE_GROUP_1_LABEL, url=MOVIE_GROUP_1_URL, style="primary"))
+    rows.append(group_row)
+    return InlineKeyboardMarkup(rows)
+
 #  @MrMNTG @MusammilN
 #please give credits https://github.com/MN-BOTS/ShobanaFilterBot
 
@@ -170,7 +578,65 @@ async def search_imdb_async(query, page=1):
     return await asyncio.to_thread(search_imdb, query, page)
 
 
+# IMDb lookups are repeated for the same popular titles and are stable, while
+# each uncached lookup costs an IMDb search plus a details request. Cache
+# successful results briefly; failures are never cached so an IMDb outage does
+# not stick.
+_POSTER_CACHE = OrderedDict()
+_POSTER_CACHE_TTL = 600.0
+_POSTER_CACHE_MAX = 512
+
+
+def _poster_cache_key(query, bulk, id, file, kind):
+    return (
+        str(query or '').strip().lower(),
+        bool(bulk),
+        bool(id),
+        str(file).lower() if file else None,
+        kind,
+    )
+
+
+def _copy_poster_result(result):
+    if isinstance(result, list):
+        return [dict(item) if isinstance(item, dict) else item for item in result]
+    if isinstance(result, dict):
+        return dict(result)
+    return result
+
+
+def _get_cached_poster(key):
+    entry = _POSTER_CACHE.get(key)
+    if entry is None:
+        return None
+    expires_at, result = entry
+    if expires_at < time.monotonic():
+        _POSTER_CACHE.pop(key, None)
+        return None
+    _POSTER_CACHE.move_to_end(key)
+    return _copy_poster_result(result)
+
+
+def _store_poster(key, result):
+    if not result:
+        return
+    _POSTER_CACHE[key] = (time.monotonic() + _POSTER_CACHE_TTL, _copy_poster_result(result))
+    _POSTER_CACHE.move_to_end(key)
+    while len(_POSTER_CACHE) > _POSTER_CACHE_MAX:
+        _POSTER_CACHE.popitem(last=False)
+
+
 async def get_poster(query, bulk=False, id=False, file=None, kind=None):
+    cache_key = _poster_cache_key(query, bulk, id, file, kind)
+    cached = _get_cached_poster(cache_key)
+    if cached is not None:
+        return cached
+    result = await _fetch_poster(query, bulk=bulk, id=id, file=file, kind=kind)
+    _store_poster(cache_key, result)
+    return _copy_poster_result(result) if result else result
+
+
+async def _fetch_poster(query, bulk=False, id=False, file=None, kind=None):
     if not id:
         # https://t.me/GetTGLink/4183
         query = (query.strip()).lower()

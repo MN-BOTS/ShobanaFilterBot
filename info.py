@@ -69,6 +69,41 @@ DATABASE_NAME = environ.get('DATABASE_NAME', "Cluster0")
 COLLECTION_NAME = environ.get('COLLECTION_NAME', 'mn_files')
 MONGO_INDEXED_SEARCH = is_enabled(environ.get('MONGO_INDEXED_SEARCH', 'false'), False)
 MONGO_SEARCH_INDEX = environ.get('MONGO_SEARCH_INDEX', 'media_titles').strip() or 'media_titles'
+# MongoDB text index on file_name: no backfill, no new fields, and it only
+# answers when it finds something (the regex path still runs otherwise). On by
+# default because a rare title otherwise scans the whole catalog per search.
+# Off by default: the text index costs ~150-250 MB per database on the free
+# tier and its search falls back to regex without it. Set true to opt in.
+MONGO_TEXT_SEARCH = is_enabled(environ.get('MONGO_TEXT_SEARCH', 'false'), False)
+# Drop the text indexes once, at startup, instead of tapping a button.
+MONGO_TEXT_INDEX = environ.get('MONGO_TEXT_INDEX', 'file_name_text').strip() or 'file_name_text'
+# {file_name: 1} cannot serve the word-boundary regex search; off saves space.
+# Set true only if a tool of yours queries exact file names.
+MONGO_FILE_NAME_INDEX = is_enabled(environ.get('MONGO_FILE_NAME_INDEX', 'false'), False)
+# Pages that found results stay in memory this long. Inserts keep them (only
+# deletes clear them), so a repeat of a popular title is answered from memory
+# instead of three round trips; 300 s was chosen so a newly added file for a
+# title that already had results shows up within five minutes at worst.
+# Where the bot itself runs; only used to explain the /dbinfo verdict.
+BOT_REGION = environ.get('BOT_REGION', 'Frankfurt')
+
+try:
+    SEARCH_CACHE_TTL = max(0, int(environ.get('SEARCH_CACHE_TTL', '300')))
+except ValueError:
+    SEARCH_CACHE_TTL = 300
+# How many pages are kept. A page is a handful of documents, so a few MB buys
+# hits on the titles a group searches for all evening.
+try:
+    SEARCH_CACHE_CAPACITY = max(32, int(environ.get('SEARCH_CACHE_CAPACITY', '512')))
+except ValueError:
+    SEARCH_CACHE_CAPACITY = 512
+# Empty pages (a title that is not in the catalog) are cached for longer: they
+# still cost the full scan to produce, and indexing clears them on the next
+# insert, so a newly added file appears at once.
+try:
+    EMPTY_SEARCH_TTL = max(0, int(environ.get('EMPTY_SEARCH_TTL', '300')))
+except ValueError:
+    EMPTY_SEARCH_TTL = 300
 DATABASE_URI2 = environ.get('DATABASE_URI2', "")
 DATABASE_URI3 = environ.get('DATABASE_URI3', "")
 DATABASE_URI4 = environ.get('DATABASE_URI4', "")

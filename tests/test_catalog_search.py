@@ -21,6 +21,11 @@ def load_catalog(*, mongo, store=None):
     settings.USE_CAPTION_FILTER = False
     settings.MONGO_INDEXED_SEARCH = False
     settings.MONGO_SEARCH_INDEX = "media_titles"
+    settings.SEARCH_CACHE_TTL = 60
+    settings.EMPTY_SEARCH_TTL = 300
+    settings.MONGO_TEXT_SEARCH = False
+    settings.MONGO_TEXT_INDEX = 'file_name_text'
+    settings.MONGO_FILE_NAME_INDEX = False
     for shard in range(2, 6):
         setattr(settings, f'DATABASE_URI{shard}', '')
         setattr(settings, f'DATABASE_NAME{shard}', 'catalog')
@@ -61,6 +66,30 @@ def telegram_media():
 
 # Existing catalog ID for the fixture, generated using the old encoder.
 LEGACY_CATALOG_ID = 'BAADAgADt3oABi5qAAYWBA'
+
+
+class SearchCacheLifecycleTest(IsolatedAsyncioTestCase):
+    async def test_saving_a_file_does_not_flush_cached_searches(self):
+        """Indexing is continuous; flushing on every insert made every search a miss."""
+        catalog = load_catalog(mongo=True)
+        catalog._next_write_collection = MagicMock(
+            return_value=SimpleNamespace(insert_one=AsyncMock(return_value=None))
+        )
+        media_item = SimpleNamespace(
+            file_id=LEGACY_CATALOG_ID,
+            file_name='Kgf.Chapter.2.2022.mkv',
+            file_size=42,
+            file_type='video',
+            mime_type='video/mkv',
+            caption=None,
+        )
+        with patch.object(catalog._SEARCH_CACHE, 'invalidate') as invalidate, \
+                patch.object(catalog._SEARCH_CACHE, 'drop_empty') as drop_empty:
+            result = await catalog.save_file(media_item)
+
+        self.assertEqual(result, (True, 1))
+        invalidate.assert_not_called()
+        drop_empty.assert_called_once()
 
 
 class CatalogSearchTest(IsolatedAsyncioTestCase):
@@ -180,3 +209,62 @@ class CatalogSearchTest(IsolatedAsyncioTestCase):
         self.assertEqual(details, files)
         self.assertEqual(len(calls), 2)
         self.assertTrue(all(thread != caller_thread for thread in calls))
+
+    async def test_search_pages_reuse_cached_prefix_window(self):
+        catalog = load_catalog(mongo=True)
+        calls = []
+
+        async def load(query, file_type, limit, offset, fast, stats=None):
+            calls.append((limit, offset, fast))
+            total = 35
+            end = min(offset + limit, total)
+            files = [SimpleNamespace(file_id=str(i)) for i in range(offset, end)]
+            if fast:
+                has_more = end < total
+                return files, (end if has_more else ''), end + (1 if has_more else 0)
+            return files, (end if end < total else ''), total
+
+        catalog._load_search_results = load
+
+        page1, next1, total1 = await catalog.get_search_results('title', max_results=3, offset=0, fast=True)
+        page2, next2, total2 = await catalog.get_search_results('title', max_results=3, offset=3, fast=True)
+        page10, next10, total10 = await catalog.get_search_results('title', max_results=3, offset=27, fast=True)
+
+        self.assertEqual([f.file_id for f in page1], ['0', '1', '2'])
+        self.assertEqual([f.file_id for f in page2], ['3', '4', '5'])
+        self.assertEqual([f.file_id for f in page10], ['27', '28', '29'])
+        self.assertEqual((next1, total1), (3, 4))
+        self.assertEqual((next2, total2), (6, 7))
+        self.assertEqual((next10, total10), (30, 31))
+        self.assertEqual(calls, [(30, 0, True)], 'later pages must slice the cached prefix')
+
+        # Exact searches keep their real total while reusing the same window.
+        exact1, exact_next1, exact_total1 = await catalog.get_search_results('exact', max_results=3, offset=0)
+        exact2, exact_next2, exact_total2 = await catalog.get_search_results('exact', max_results=3, offset=3)
+        self.assertEqual([f.file_id for f in exact1], ['0', '1', '2'])
+        self.assertEqual([f.file_id for f in exact2], ['3', '4', '5'])
+        self.assertEqual((exact_next1, exact_total1), (3, 35))
+        self.assertEqual((exact_next2, exact_total2), (6, 35))
+        self.assertEqual(calls, [(30, 0, True), (30, 0, False)])
+
+
+class CatalogQueryNormalizationTest(IsolatedAsyncioTestCase):
+    def test_special_symbols_are_ignored_when_searching(self):
+        """Saved file names flatten punctuation, so queries must too:
+        "O.M: Operation Mole" must match "O M Operation Mole 2026 ..."."""
+        catalog = load_catalog(mongo=True)
+        self.assertEqual(
+            catalog._normalize_catalog_query("O.M: Operation Mole"),
+            "O M Operation Mole",
+        )
+        self.assertEqual(
+            catalog._normalize_catalog_query("Aakasamlo Oka Tara #Kannada"),
+            "Aakasamlo Oka Tara Kannada",
+        )
+        search_filter = catalog._build_mongo_search_filter("O.M: Operation Mole")
+        regex = search_filter['file_name']
+        self.assertIsNotNone(regex.search("O M Operation Mole 2026 DS4K 1080p"))
+        hashtag_filter = catalog._build_mongo_search_filter("Aakasamlo Oka Tara #Kannada")
+        self.assertIsNotNone(
+            hashtag_filter['file_name'].search("Aakasamlo Oka Tara Kannada 2024")
+        )

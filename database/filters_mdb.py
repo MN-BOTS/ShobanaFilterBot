@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 
 from database.mongo_clients import mongo_client
 from pyrogram import enums
@@ -19,12 +20,26 @@ if USE_MONGO:
     myclient = mongo_client(DATABASE_URI)
     mydb = myclient[DATABASE_NAME]
 
+# Manual-filter keyword lists are read on every group message, so keep them in
+# memory. Every mutator invalidates the affected group; the TTL is only a
+# safety net for a missed invalidation.
+_FILTERS_TTL = 60.0
+_FILTERS_CACHE = {}  # group_id -> (expiry, [keywords])
+
+
+def invalidate_filters_cache(group_id=None):
+    if group_id is None:
+        _FILTERS_CACHE.clear()
+    else:
+        _FILTERS_CACHE.pop(group_id, None)
+
 
 async def add_filter(grp_id, text_key, reply_text, btn, file, alert):
     if USE_MONGO:
         mycol = mydb[str(grp_id)]
         data = {'text': str(text_key), 'reply': str(reply_text), 'btn': str(btn), 'file': str(file), 'alert': str(alert)}
         await mycol.update_one({'text': str(text_key)}, {"$set": data}, upsert=True)
+        invalidate_filters_cache(grp_id)
         return
 
     with store.begin() as conn:
@@ -34,6 +49,7 @@ async def add_filter(grp_id, text_key, reply_text, btn, file, alert):
             conn.execute(text("UPDATE filters SET reply_text=:r, btn=:b, file_id=:f, alert=:a WHERE group_id=:g AND text_key=:t"), params)
         else:
             conn.execute(text("INSERT INTO filters(group_id, text_key, reply_text, btn, file_id, alert) VALUES (:g,:t,:r,:b,:f,:a)"), params)
+    invalidate_filters_cache(grp_id)
 
 
 async def find_filter(group_id, name):
@@ -57,11 +73,23 @@ def _sql_find_filter(group_id, name):
 
 
 async def get_filters(group_id):
+    now = time.monotonic()
+    cached = _FILTERS_CACHE.get(group_id)
+    if cached is not None:
+        expires_at, keywords = cached
+        if expires_at >= now:
+            return list(keywords)
+        _FILTERS_CACHE.pop(group_id, None)
+
     if USE_MONGO:
         mycol = mydb[str(group_id)]
-        return [file['text'] async for file in mycol.find({}, {'_id': 0, 'text': 1})]
+        keywords = [file['text'] async for file in mycol.find({}, {'_id': 0, 'text': 1})]
+    else:
+        keywords = await asyncio.to_thread(_sql_get_filters, group_id)
 
-    return await asyncio.to_thread(_sql_get_filters, group_id)
+    keywords = list(keywords)
+    _FILTERS_CACHE[group_id] = (now + _FILTERS_TTL, keywords)
+    return list(keywords)
 
 
 def _sql_get_filters(group_id):
@@ -78,10 +106,12 @@ async def delete_filter(message, text_key, group_id):
             await message.reply_text(f"'`{text_key}`'  deleted. I'll not respond to that filter anymore.", quote=True, parse_mode=enums.ParseMode.MARKDOWN)
         else:
             await message.reply_text("Couldn't find that filter!", quote=True)
+        invalidate_filters_cache(group_id)
         return
 
     with store.begin() as conn:
         res = conn.execute(text("DELETE FROM filters WHERE group_id=:g AND text_key=:t"), {"g": group_id, "t": text_key})
+    invalidate_filters_cache(group_id)
     if res.rowcount:
         await message.reply_text(f"'`{text_key}`'  deleted. I'll not respond to that filter anymore.", quote=True, parse_mode=enums.ParseMode.MARKDOWN)
     else:
@@ -94,6 +124,7 @@ async def del_all(message, group_id, title):
             await message.edit_text(f"Nothing to remove in {title}!")
             return
         await mydb[str(group_id)].drop()
+        invalidate_filters_cache(group_id)
         await message.edit_text(f"All filters from {title} has been removed")
         return
 
@@ -103,6 +134,7 @@ async def del_all(message, group_id, title):
             await message.edit_text(f"Nothing to remove in {title}!")
             return
         conn.execute(text("DELETE FROM filters WHERE group_id=:g"), {"g": group_id})
+        invalidate_filters_cache(group_id)
         await message.edit_text(f"All filters from {title} has been removed")
 
 

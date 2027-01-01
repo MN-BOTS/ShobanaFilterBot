@@ -70,15 +70,22 @@ class MongoSenderTest(unittest.TestCase):
                 assert [c.args[:2] for c in client.send_cached_media.await_args_list] == [(-100456, 'file01'), (-100123, 'file02')]
                 assert restored.sent == 3 and restored.phase == 'complete'
 
-                # A changed collection stops before any sending.
+                # A rebalanced catalog continues instead of calling the job dead:
+                # the position is an _id cursor and the note says what changed.
                 restored = sender._restore(checkpoint)
                 client = NS(send_cached_media=AsyncMock())
                 with patch.object(sender, 'mongo_maintenance_collections', return_value=(object(),)), \\
                      patch.object(sender, 'primary_collections', side_effect=lambda x: x), \\
-                     patch.object(sender, 'collection_ids', AsyncMock(return_value=('different-id',))):
+                     patch.object(sender, 'collection_ids', AsyncMock(return_value=('different-id', 'extra-id'))), \\
+                     patch.object(sender, 'iter_unique_catalog', records), \\
+                     patch.object(sender, '_save_checkpoint', AsyncMock()), \\
+                     patch.object(sender, '_wait', no_wait):
                     await sender._send(client, message, restored)
-                client.send_cached_media.assert_not_awaited()
-                assert restored.phase == 'failed'
+                assert [c.args[:2] for c in client.send_cached_media.await_args_list] == [(-100456, 'file01'), (-100123, 'file02')]
+                assert restored.phase == 'complete'
+                assert 'now spans 2 database(s)' in restored.notice
+                # Elapsed time is carried across runs, not reset to zero.
+                assert restored.elapsed >= 0 and restored.started is None
 
                 job = sender.SendJob(123, 'token', ((-100123, None),), None)
                 sender._job = job

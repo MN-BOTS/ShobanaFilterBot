@@ -121,14 +121,34 @@ class TextCatalogSearchTest(IsolatedAsyncioTestCase):
         self.assertEqual(sent['file_type'], 'video')
         self.assertIn('file_name', sent)
 
-    async def test_several_words_are_never_answered_from_the_text_index(self):
-        """$text ORs its terms: "salt n pepper 2011" would return every 2011 file."""
-        col = shard([doc('Black Mirror 2011 S06E02', 1)])
-        search = TextCatalogSearch([col])
-        self.assertIsNone(
-            await search.search('salt n pepper 2011', None, 0, 10, True, name_filter=NAME)
+    async def test_several_words_narrow_on_one_word_and_keep_the_regex(self):
+        """$text ORs its terms, so only the most distinctive one is sent."""
+        col = shard([doc('Salt N Pepper 2011', 1)])
+        found = await TextCatalogSearch([col]).search(
+            'salt n pepper 2011', None, 0, 10, True, name_filter=NAME,
         )
-        col.find.assert_not_called()
+        self.assertIsNotNone(found)
+        sent = col.find.call_args.args[0]
+        self.assertEqual(sent['$text'], {'$search': 'pepper'})
+        self.assertIn('file_name', sent)  # the caller's regex still decides
+
+    async def test_a_year_never_wins_over_a_title_word(self):
+        col = shard([doc('KGF Chapter 2 2018', 1)])
+        await TextCatalogSearch([col]).search('Kgf 2018', None, 0, 10, True, name_filter=NAME)
+        self.assertEqual(col.find.call_args.args[0]['$text'], {'$search': 'Kgf'})
+
+    async def test_codec_and_language_tags_do_not_win_either(self):
+        col = shard([doc('Innale 2019 Malayalam 1080p', 1)])
+        await TextCatalogSearch([col]).search(
+            'Innale 2019 Malayalam 1080p', None, 0, 10, True, name_filter=NAME,
+        )
+        self.assertEqual(col.find.call_args.args[0]['$text'], {'$search': 'Innale'})
+
+    async def test_an_unindexed_word_falls_back_instead_of_answering_empty(self):
+        col = shard([])  # the index holds nothing for that word
+        self.assertIsNone(await TextCatalogSearch([col]).search(
+            'salt n pepper 2011', None, 0, 10, True, name_filter=NAME,
+        ))
 
     async def test_a_missing_regex_filter_is_refused(self):
         """Without the caller's regex the index could answer with unrelated titles."""
@@ -155,6 +175,7 @@ def load_catalog():
     settings.EMPTY_SEARCH_TTL = 300
     settings.MONGO_TEXT_SEARCH = True
     settings.MONGO_TEXT_INDEX = 'file_name_text'
+    settings.MONGO_FILE_NAME_INDEX = False
     settings.MONGO_SHARD_COUNT = 1
     for name in ('DATABASE_URI2', 'DATABASE_URI3', 'DATABASE_URI4', 'DATABASE_URI5'):
         setattr(settings, name, '')
@@ -173,7 +194,7 @@ def load_catalog():
 
 async def drain(catalog):
     for _ in range(10):
-        pending = list(catalog._TEXT_INDEX_TASKS)
+        pending = list(catalog._BACKGROUND_TASKS)
         if not pending:
             return
         await asyncio.gather(*pending, return_exceptions=True)
@@ -204,7 +225,7 @@ class TextIndexBuildTest(IsolatedAsyncioTestCase):
         catalog._mongo_collections = [col]
         catalog.Media.start_text_index_build()
         await drain(catalog)  # would raise here if the task leaked an exception
-        self.assertEqual(catalog._TEXT_INDEX_TASKS, set())
+        self.assertEqual(catalog._BACKGROUND_TASKS, set())
 
 
 class CatalogBackendLabelTest(IsolatedAsyncioTestCase):
@@ -244,7 +265,7 @@ class CatalogBackendLabelTest(IsolatedAsyncioTestCase):
 class TextSearchDefaultsTest(IsolatedAsyncioTestCase):
     """A deploy must fix rare-title latency without anyone editing env vars."""
 
-    def test_enabled_without_any_configuration(self):
+    def test_disabled_without_any_configuration(self):
         import os
         import subprocess
 
@@ -258,13 +279,13 @@ class TextSearchDefaultsTest(IsolatedAsyncioTestCase):
             cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=120,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), 'True file_name_text')
+        self.assertEqual(result.stdout.strip(), 'False file_name_text')
 
-    def test_can_still_be_turned_off(self):
+    def test_can_still_be_turned_on(self):
         import os
         import subprocess
 
-        env = dict(os.environ, MONGO_TEXT_SEARCH='false')
+        env = dict(os.environ, MONGO_TEXT_SEARCH='true')
         env.setdefault('API_ID', '12345')
         env.setdefault('API_HASH', '0123456789abcdef0123456789abcdef')
         result = subprocess.run(
@@ -272,4 +293,76 @@ class TextSearchDefaultsTest(IsolatedAsyncioTestCase):
             cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=120,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), 'False')
+        self.assertEqual(result.stdout.strip(), 'True')
+
+
+class VerificationCostTest(IsolatedAsyncioTestCase):
+    """Every verification is a round trip per shard, on the search path."""
+
+    async def test_a_successful_query_stops_the_rechecking(self):
+        import time as time_module
+
+        rows = [doc('Salt N Pepper 2011', 1)]
+        col = shard(rows)
+        search = TextCatalogSearch([col])
+        await search.search('salt n pepper 2011', None, 0, 10, True, name_filter=NAME)
+        self.assertEqual(col.index_information.await_count, 1)
+
+        # A minute later the old TTL would re-verify; a proven index must not.
+        later = time_module.monotonic() + 120
+        with patch('database.text_search.time.monotonic', return_value=later):
+            await search.search('salt n pepper 2011', None, 0, 10, True, name_filter=NAME)
+        self.assertEqual(col.index_information.await_count, 1)
+
+    async def test_a_failure_forces_a_fresh_check(self):
+        import time as time_module
+
+        col = shard([doc('KGF', 1)])
+        search = TextCatalogSearch([col])
+        await search.search('kgf', None, 0, 10, True, name_filter=NAME)
+        self.assertEqual(col.index_information.await_count, 1)
+
+        col.find.return_value.to_list = AsyncMock(side_effect=OperationFailure('boom'))
+        later = time_module.monotonic() + 10
+        with patch('database.text_search.time.monotonic', return_value=later):
+            self.assertIsNone(
+                await search.search('kgf', None, 0, 10, True, name_filter=NAME)
+            )
+        self.assertEqual(search._ready_until, 0)
+
+
+class NoTextIndexTest(IsolatedAsyncioTestCase):
+    """The text index is opt-in: off by default, and dropped at startup."""
+
+    async def test_nothing_is_built_when_text_search_is_off(self):
+        catalog = load_catalog()
+        catalog.MONGO_TEXT_SEARCH = False
+        col = MagicMock()
+        col.name = 'files'
+        col.create_index = AsyncMock()
+        catalog._mongo_collections = [col]
+        catalog.Media.start_text_index_build()
+        await drain(catalog)
+        self.assertEqual(col.create_index.await_count, 0)
+
+    async def test_it_is_built_when_text_search_is_asked_for(self):
+        catalog = load_catalog()
+        catalog.MONGO_TEXT_SEARCH = True
+        col = MagicMock()
+        col.name = 'files'
+        col.create_index = AsyncMock()
+        col.estimated_document_count = AsyncMock(return_value=10)
+        catalog._mongo_collections = [col]
+        catalog.Media.start_text_index_build()
+        await drain(catalog)
+        self.assertEqual(col.create_index.await_count, 1)
+
+    async def test_the_startup_drop_asks_for_the_text_index_when_it_is_off(self):
+        catalog = load_catalog()
+        catalog.MONGO_TEXT_SEARCH = False
+        catalog._mongo_collections = [MagicMock()]
+        result = {'freed': 190_000_000, 'dropped': ['file_name_text'], 'errors': []}
+        with patch('database.storage.drop_unused_indexes',
+                   new=AsyncMock(return_value=result)) as drop:
+            await catalog.drop_unused_indexes()
+        self.assertTrue(drop.await_args.kwargs['text'])
