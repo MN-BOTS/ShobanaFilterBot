@@ -1,8 +1,9 @@
-import random
 import re, asyncio, time, shutil, psutil, os, sys
 from pyrogram import Client, filters, enums
 from pyrogram.types import *
-from info import BOT_START_TIME, ADMINS
+from info import BOT_START_TIME, ADMINS, BOT_REGION
+from database.ia_filterdb import database_geography
+from database.db_info import render as render_geo
 from utils import humanbytes  
 
 CMD = ["/", "."]
@@ -37,6 +38,17 @@ async def stats(bot, update):
 
     msg = await bot.send_message(chat_id=update.chat.id, text="__𝖯𝗋𝗈𝖼𝖾𝗌𝗌𝗂𝗇𝗀...__", parse_mode=enums.ParseMode.MARKDOWN)         
     await msg.edit_text(text=ms_g, parse_mode=enums.ParseMode.HTML)
+
+@Client.on_message(filters.command(["dbinfo", "region"], CMD) & filters.user(ADMINS))
+async def db_info_cmd(bot, update):
+    msg = await update.reply_text("__𝖯𝗋𝗈𝖻𝗂𝗇𝗀 𝖽𝖺𝗍𝖺𝖻𝖺𝗌𝖾𝗌...__")
+    try:
+        rows = await database_geography()
+        text = render_geo(rows, BOT_REGION) or "No MongoDB databases are configured."
+    except Exception as e:
+        text = f"Could not probe the databases: {e}"
+    await msg.edit_text(text, parse_mode=enums.ParseMode.HTML)
+
 
 @Client.on_message(filters.command("restart") & filters.user(ADMINS))
 async def stop_button(bot, message):

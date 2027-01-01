@@ -10,6 +10,15 @@ from database.random_fsub import RandomFsubStore
 MAX_CHANNELS = 24
 
 
+def _has_capacity(count, limit) -> bool:
+    """A channel without a limit (limit is None) never retires."""
+    return limit is None or count < limit
+
+
+def _is_limit_reached(count, limit) -> bool:
+    return limit is not None and count >= limit
+
+
 class Rotation:
     def __init__(self, store):
         self.store = store
@@ -84,15 +93,15 @@ class Rotation:
             if pending in pool and pending not in used:
                 # An already recorded request remains valid even when it filled the last slot.
                 if await self.store.has_request(pending, user) or (
-                    member == pending and await self._count(pending) < pool[pending]['limit']
+                    member == pending and _has_capacity(await self._count(pending), pool[pending].get('limit'))
                 ):
                     if fixed_ok:
                         await self.store.put(key, {'last': fingerprint, 'used': sorted(used | {pending})})
                     return None
-                if await self._count(pending) < pool[pending]['limit']:
+                if _has_capacity(await self._count(pending), pool[pending].get('limit')):
                     return pending, pool[pending]['link']
             choices = [cid for cid, entry in pool.items()
-                       if cid not in used and await self._count(cid) < entry['limit']]
+                       if cid not in used and _has_capacity(await self._count(cid), entry.get('limit'))]
             if not choices:
                 return None
             channel = random.choice(choices)
@@ -104,7 +113,7 @@ class Rotation:
             entry = (await self._load())['pool'].get(str(channel))
             if not entry or channel in fixed_channels or not link or entry['link'] != link:
                 return False
-            if await self._count(channel) >= entry['limit']:
+            if _is_limit_reached(await self._count(channel), entry.get('limit')):
                 return False
             state = await self.store.get(f'user:{user}')
             if not state or (state.get('pending') != channel and channel not in state.get('used', ())):

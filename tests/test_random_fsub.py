@@ -3,9 +3,9 @@ import copy
 import importlib.util
 from pathlib import Path
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 
 class FakeStore:
@@ -95,3 +95,107 @@ class RandomFsubTest(IsolatedAsyncioTestCase):
         self.assertIsNone(await service.challenge(7, 'another', fixed_ok=True, fixed_channels=[]))
         self.assertEqual((await service.config())[1][-10002], 0)
         self.assertIsNone(await service.challenge(8, 'file', fixed_ok=True, fixed_channels=[-10002]))
+
+    async def test_channel_without_limit_is_unlimited(self):
+        service = load_rotation().rotation
+        await service.change('add', -10002, None, 'a')
+        for user in (7, 8, 9):
+            self.assertEqual(
+                await service.challenge(user, 'file', fixed_ok=True, fixed_channels=[]),
+                (-10002, 'a'),
+            )
+            self.assertTrue(await service.record_join_request(user, -10002, 'a'))
+        # No limit entered -> the channel never retires at a quota.
+        self.assertEqual(
+            await service.challenge(10, 'file', fixed_ok=True, fixed_channels=[]),
+            (-10002, 'a'),
+        )
+        cfg, counts = await service.config()
+        self.assertIsNone(cfg['pool']['-10002']['limit'])
+        self.assertEqual(counts[-10002], 3)
+
+
+class _FakeClient:
+    @staticmethod
+    def on_message(*args, **kwargs):
+        return lambda func: func
+
+
+class FakeRotation:
+    def __init__(self):
+        self.changes = []
+
+    async def config(self):
+        return {'fixed': None, 'pool': {}}, {}
+
+    async def change(self, *args):
+        self.changes.append(args)
+
+    async def challenge(self, *args, **kwargs):
+        return None
+
+
+def load_randomfsub_plugin(rotation):
+    pyrogram = SimpleNamespace(
+        Client=_FakeClient,
+        enums=SimpleNamespace(ParseMode=SimpleNamespace(DISABLED='disabled')),
+        filters=MagicMock(),
+    )
+    stubs = {
+        'pyrogram': pyrogram,
+        'pyrogram.types': SimpleNamespace(
+            InlineKeyboardButton=object, InlineKeyboardMarkup=object
+        ),
+        'info': SimpleNamespace(ADMINS=[1], RANDOM_FSUB=True),
+        'random_fsub': SimpleNamespace(rotation=rotation),
+        'utils': SimpleNamespace(
+            create_invite_links=AsyncMock(return_value={}),
+            get_fixed_fsub_channels=AsyncMock(return_value=[]),
+            get_or_create_invite_link=AsyncMock(return_value='https://t.me/+req'),
+            is_subscribed=AsyncMock(return_value=True),
+            temp=SimpleNamespace(U_NAME='bot'),
+            styled_button=lambda text, **kwargs: (text, kwargs),
+        ),
+    }
+    path = Path(__file__).resolve().parents[1] / 'plugins' / 'random_fsub.py'
+    spec = importlib.util.spec_from_file_location('_test_randomfsub_plugin', path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    with patch.dict(sys.modules, stubs):
+        spec.loader.exec_module(module)
+    return module
+
+
+class RandomFsubCommandTest(IsolatedAsyncioTestCase):
+    async def test_add_without_limit_is_unlimited(self):
+        rotation = FakeRotation()
+        plugin = load_randomfsub_plugin(rotation)
+        message = SimpleNamespace(
+            text='/randomfsub add -100456', reply_text=AsyncMock()
+        )
+
+        await plugin.manage_rotation(object(), message)
+
+        self.assertEqual(rotation.changes, [('add', -100456, None, 'https://t.me/+req')])
+
+    async def test_add_with_limit_still_works(self):
+        rotation = FakeRotation()
+        plugin = load_randomfsub_plugin(rotation)
+        message = SimpleNamespace(
+            text='/randomfsub add -100456 10k', reply_text=AsyncMock()
+        )
+
+        await plugin.manage_rotation(object(), message)
+
+        self.assertEqual(rotation.changes, [('add', -100456, 10000, 'https://t.me/+req')])
+
+    async def test_limit_without_value_clears_to_unlimited(self):
+        rotation = FakeRotation()
+        plugin = load_randomfsub_plugin(rotation)
+        message = SimpleNamespace(
+            text='/randomfsub limit -100456', reply_text=AsyncMock()
+        )
+
+        await plugin.manage_rotation(object(), message)
+
+        self.assertEqual(rotation.changes, [('limit', -100456, None, None)])

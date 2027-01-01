@@ -120,6 +120,7 @@ async def admin_upd_mode(client, query):
 async def admin_setmode(client, query):
     mode = query.matches[0].group(1)
     nu.set_runtime_update_config("CHANNEL_SEND_MODE", mode)
+    await nu.save_runtime_config()
     await query.answer(f"Mode set to {mode}")
     await query.message.edit_text(_updates_text(), reply_markup=_updates_markup())
 
@@ -137,5 +138,6 @@ async def admin_num_apply(client, query):
     elif key=="psize": nu.set_runtime_update_config("PAGE_SIZE", cfg["PAGE_SIZE"] + delta)
     elif key=="dlsize": nu.set_runtime_update_config("GETDLINK_PAGE_SIZE", cfg["GETDLINK_PAGE_SIZE"] + delta)
     elif key=="sdelay": nu.set_runtime_update_config("SEND_DELAY", round(cfg["SEND_DELAY"] + (0.1*delta), 2))
+    await nu.save_runtime_config()
     await query.answer("Updated")
     await query.message.edit_text(_updates_text(), reply_markup=_updates_markup())

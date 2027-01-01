@@ -7,9 +7,10 @@ from pyrogram import Client, filters
 from pyrogram.enums import ParseMode
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from database.ia_filterdb import get_search_results
 from database.users_chats_db import db
 from info import ADMINS
-from utils import get_poster
+from utils import get_fixed_fsub_channels, get_or_create_invite_link, get_poster, styled_button, temp, today_release_title, release_title_buttons
 
 logger = logging.getLogger(__name__)
 
@@ -19,15 +20,39 @@ SEND_DELAY         = 0.5  # seconds between channel sends (flood-wait safety)
 GETDLINK_PAGE_SIZE = 10    # results per page in /getdlink picker (no hard cap)
 GROUP_SIZE         = 10   # number of titles per grouped channel message
 
+# ─── OTT movie list (individual mode only) ────────────────────────────────────
+# One pinned message with today's releases as DownloadNow buttons, sent to
+# the update channel(s) plus every group with at least this many members.
+# Deliberately NOT sent in grouped/manual modes, and NOT attached to
+# no-result search replies (see plugins/pm_filter.py).
+OTT_LIST_MIN_GROUP_MEMBERS = 100
+OTT_LIST_MAX_TITLES        = 20  # cap on button titles in one OTT list post
+
 # ─── Channel send mode ────────────────────────────────────────────────────────
 # "individual" → send each title as its own IMDb card message (with button)
 # "grouped"    → accumulate, auto-flush every GROUP_SIZE titles as a plain list
 # "manual"     → accumulate forever; admin triggers send with /sendupnow
-CHANNEL_SEND_MODE: str = "grouped"
+CHANNEL_SEND_MODE: str = "individual"
 
 # ─── Grouped message footer ───────────────────────────────────────────────────
 # Shown at the bottom of every grouped channel post. Edit to match your bot/channel.
 GROUP_SEARCH_TEXT: str = "🔍 Search movies → @malayalam_2022"
+
+# ─── Individual-card buttons ──────────────────────────────────────────────────
+# Row 1: Download (bot search deep link). Row 2: Movie Group 2 (fixed random
+# FSUB request-group link, resolved at send time) + Movie Group 1 below.
+MOVIE_GROUP_1_LABEL: str = "Movie Group 1"
+MOVIE_GROUP_1_URL: str = "https://t.me/+lDqwbJoxdv03ZDk0"
+MOVIE_GROUP_2_LABEL: str = "Movie Group 2"
+
+# ─── Auto-update eligibility ──────────────────────────────────────────────────
+# Announce only releases from the previous year, current year, or next/future
+# year. This is computed from the date at runtime, so it keeps working for
+# every future year without manual edits.
+RELEASE_YEAR_BACK: int = 1
+RELEASE_YEAR_FORWARD: int = 1
+_CATALOG_MATCH_CONFIDENCE = 0.85
+_CATALOG_CHECK_RESULTS = 10
 
 LANG_MAP = {
     "mal": "Malayalam",
@@ -78,6 +103,33 @@ def set_runtime_update_config(key: str, value):
         GROUP_SEARCH_TEXT = str(value)
     else:
         raise KeyError(key)
+
+async def save_runtime_config() -> None:
+    """Store the admin panel's settings; they are module globals otherwise."""
+    try:
+        await db.set_runtime_config(get_runtime_update_config())
+    except Exception:
+        logger.exception("Could not save the movie-update settings")
+
+
+async def load_runtime_config(client=None) -> None:
+    """Apply the saved settings at startup instead of the defaults.
+
+    ``client`` is accepted because the startup hooks receive the bot client.
+    """
+    try:
+        values = await db.get_runtime_config()
+    except Exception:
+        logger.exception("Could not read the movie-update settings")
+        return
+    for key, value in (values or {}).items():
+        try:
+            set_runtime_update_config(key, value)
+        except (KeyError, TypeError, ValueError):
+            logger.warning("Ignoring saved setting %s=%r", key, value)
+    if values:
+        logger.info("Movie-update settings restored: %s", values)
+
 
 # ─── Per-admin session state for /getdlink flow ───────────────────────────────
 # Structure: { user_id: { "results": [...], "query": str, "page": int } }
@@ -301,10 +353,196 @@ def _title_confidence(parsed: str, imdb_title: str) -> float:
     return overlap / max(len(p_words), len(i_words))
 
 
+def _release_year_window() -> tuple[int, int]:
+    """(previous_year, next_year) around the current year, computed dynamically."""
+    current_year = datetime.now(timezone.utc).year
+    return current_year - RELEASE_YEAR_BACK, current_year + RELEASE_YEAR_FORWARD
+
+
+def _is_recent_release_year(year) -> bool:
+    """True for previous/current/next year releases. Unknown years don't block."""
+    if year in (None, "", "N/A"):
+        return True
+    try:
+        release_year = int(year)
+    except (TypeError, ValueError):
+        return True
+    first_year, last_year = _release_year_window()
+    return first_year <= release_year <= last_year
+
+
+def _normalize_match_title(title: str) -> str:
+    compact = normalize_compact_title(str(title or ""))
+    return re.sub(r"[^a-z0-9]+", " ", compact.lower()).strip()
+
+
+def _normalize_file_name(name) -> str:
+    return re.sub(r"\s+", " ", str(name or "").strip().lower())
+
+
+def _doc_value(doc, key):
+    if isinstance(doc, dict):
+        return doc.get(key)
+    return getattr(doc, key, None)
+
+
+def _doc_file_id(doc):
+    return _doc_value(doc, "file_id") or _doc_value(doc, "_id")
+
+
+def _doc_raw_name(doc) -> str:
+    for key in ("file_name", "caption"):
+        value = _doc_value(doc, key)
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            value = getattr(value, "html", None) or str(value)
+        value = value.strip()
+        if value:
+            return value
+    return ""
+
+
+def _is_same_catalog_release(
+    target_title,
+    target_year,
+    target_season,
+    target_episode,
+    cand_title,
+    cand_year,
+    cand_season,
+    cand_episode,
+) -> bool:
+    """Strict-ish match used only to decide whether the bot DB already has it."""
+    if not target_title or not cand_title:
+        return False
+
+    if (
+        _normalize_match_title(target_title) != _normalize_match_title(cand_title)
+        and _title_confidence(str(target_title), str(cand_title)) < _CATALOG_MATCH_CONFIDENCE
+    ):
+        return False
+
+    if target_year and cand_year:
+        try:
+            if abs(int(target_year) - int(cand_year)) > 1:
+                return False
+        except (TypeError, ValueError):
+            pass
+
+    target_is_series = target_season is not None or target_episode is not None
+    cand_is_series = cand_season is not None or cand_episode is not None
+    if target_is_series:
+        if not cand_is_series:
+            return False
+        if target_season is not None and cand_season is not None:
+            try:
+                if int(target_season) != int(cand_season):
+                    return False
+            except (TypeError, ValueError):
+                if str(target_season) != str(cand_season):
+                    return False
+    elif cand_is_series:
+        return False
+
+    return True
+
+
+async def _catalog_has_release(
+    *,
+    targets,
+    season,
+    episode,
+    exclude_file_name=None,
+    exclude_file_id=None,
+) -> bool:
+    """
+    Return True when the bot catalog already contains the same release.
+
+    ``targets`` is a list of (title, year) pairs to match against. The file
+    that triggered this update is excluded: channel uploads are saved to the
+    DB before the update queue runs, so that exact file would otherwise match
+    itself and suppress every announcement.
+    """
+    queries: list[str] = []
+    seen: set[str] = set()
+    for target_title, _target_year in targets:
+        query = str(target_title or "").strip()
+        key = query.lower()
+        if query and key not in seen:
+            seen.add(key)
+            queries.append(query)
+
+    for query in queries:
+        try:
+            files, _next_offset, _total = await get_search_results(
+                query,
+                max_results=_CATALOG_CHECK_RESULTS,
+                offset=0,
+                fast=True,
+            )
+        except Exception:
+            # Fail open: a broken availability check must not hide new updates.
+            logger.exception("Catalog availability check failed for %r; announcing anyway", query)
+            return False
+
+        for doc in files or []:
+            doc_id = _doc_file_id(doc)
+            if exclude_file_id and doc_id and str(doc_id) == str(exclude_file_id):
+                continue
+
+            raw_name = _doc_raw_name(doc)
+            if not raw_name:
+                continue
+            if (
+                exclude_file_name
+                and _normalize_file_name(raw_name) == _normalize_file_name(exclude_file_name)
+                and (not exclude_file_id or not doc_id)
+            ):
+                continue
+
+            cand_title, cand_year, cand_season, cand_episode = parse_title_year_and_season(raw_name)
+            for target_title, target_year in targets:
+                if _is_same_catalog_release(
+                    target_title,
+                    target_year,
+                    season,
+                    episode,
+                    cand_title,
+                    cand_year,
+                    cand_season,
+                    cand_episode,
+                ):
+                    return True
+    return False
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 #  SHARED MESSAGE BUILDER
 #  Used by both the auto-update pipeline and the /getdlink manual flow
 # ══════════════════════════════════════════════════════════════════════════════
+
+async def _fixed_request_group_link(bot: Client) -> str | None:
+    """Invite (join-request) link for the fixed random-FSUB group.
+
+    The fixed channel is the one an admin sets with ``/randomfsub fixed``;
+    ``get_fixed_fsub_channels()`` resolves it from ``rotation.fixed()``.
+    """
+    try:
+        fixed_channels = await get_fixed_fsub_channels()
+        if not fixed_channels:
+            return None
+        return await get_or_create_invite_link(
+            bot,
+            int(fixed_channels[0]),
+            "random_fsub:request",
+            creates_join_request=True,
+            name=MOVIE_GROUP_2_LABEL,
+        )
+    except Exception:
+        logger.exception("Failed to get fixed random FSUB request group link")
+        return None
+
 
 async def _build_update_message(
     bot: Client,
@@ -313,7 +551,8 @@ async def _build_update_message(
     lang: str | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """
-    Build the standard update message text + search button.
+    Build the standard update message text + buttons (Download row, then
+    Movie Group 2 / Movie Group 1 row) for individual-card posts.
     imdb must be non-None (caller's responsibility).
     Returns (text, reply_markup).
     """
@@ -325,14 +564,14 @@ async def _build_update_message(
         lines.append(f"📺 <b>{_esc(display_name)}</b>")
     else:
         lines.append(f"🎬 <b>{_esc(display_name)}</b>")
-    lines.append("")
+    details: list[str] = []
 
     if imdb.get("genres"):
-        lines.append(f"• <b>Genre:</b> {_esc(imdb['genres'])}")
+        details.append(f"• <b>Genre:</b> {_esc(imdb['genres'])}")
     if lang:
-        lines.append(f"• <b>Language:</b> {_esc(lang)}")
+        details.append(f"• <b>Language:</b> {_esc(lang)}")
     if season:
-        lines.append(f"• <b>Season:</b> {int(season):02d}")
+        details.append(f"• <b>Season:</b> {int(season):02d}")
 
     rating_parts: list[str] = []
     if imdb.get("rating"):
@@ -342,24 +581,44 @@ async def _build_update_message(
     if imdb.get("kind"):
         rating_parts.append(f"🎭 {_esc(imdb['kind'])}")
     if rating_parts:
-        lines.append(f"• <b>IMDb:</b> {' | '.join(rating_parts)}")
+        details.append(f"• <b>IMDb:</b> {' | '.join(rating_parts)}")
 
     # ── "More" as a clickable hyperlink instead of a raw URL ─────────────────
     if imdb.get("url"):
-        lines.append(
+        details.append(
             f'• <b>More:</b> <a href="{imdb["url"]}">🔗 Click here</a>'
         )
 
+    if details:
+        lines.append("")
+        lines.append("<blockquote>" + "\n".join(details) + "</blockquote>")
     text = "\n".join(lines)
 
     bot_me    = await bot.get_me()
     start_key = re.sub(r"[^a-zA-Z0-9_]+", "_", display_name).strip("_")[:50]
-    markup = InlineKeyboardMarkup([[
-        InlineKeyboardButton(
-            "🔍 Search in Bot",
-            url=f"https://t.me/{bot_me.username}?start=mntgx_{start_key}"
+
+    # Row 1: Download (existing bot search deep link).
+    rows = [[
+        styled_button(
+            "⬇️ Download",
+            url=f"https://t.me/{bot_me.username}?start=mntgx_{start_key}",
+            style="success",
         )
-    ]])
+    ]]
+
+    # Row 2: Movie Group 2 (fixed random-FSUB request group) + Movie Group 1.
+    group_row = []
+    group2_link = await _fixed_request_group_link(bot)
+    if group2_link:
+        group_row.append(
+            styled_button(MOVIE_GROUP_2_LABEL, url=group2_link, style="primary")
+        )
+    group_row.append(
+        styled_button(MOVIE_GROUP_1_LABEL, url=MOVIE_GROUP_1_URL, style="danger")
+    )
+    rows.append(group_row)
+
+    markup = InlineKeyboardMarkup(rows)
     return text, markup
 
 
@@ -473,6 +732,7 @@ async def _send_to_channels(
     display_name: str,
     imdb_key: str,                   # dedup key
     list_entry: str | None = None,   # pre-formatted /getlist line
+    is_new_release: bool = False,    # caller verified catalog did NOT have it before
 ) -> int:
     """
     Route to the correct send strategy based on CHANNEL_SEND_MODE.
@@ -488,6 +748,12 @@ async def _send_to_channels(
     # ── Always record the announced key and daily-added entry first ───────────
     await db.add_announced_key(imdb_key)
     await db.add_daily_added(list_entry or display_name)
+    # OTT novelty snapshot: only titles the caller's catalog check confirmed
+    # were NOT in the bot DB before this announcement (triggering file
+    # excluded). The nightly OTT list sends only these actually-new titles.
+    if is_new_release:
+        ott_date = datetime.now(timezone.utc).date().isoformat()
+        await db.add_ott_added(f"{ott_date}|{list_entry or display_name}")
     logger.info("✅ Recorded: %s", display_name)
 
     if CHANNEL_SEND_MODE == "individual":
@@ -527,9 +793,10 @@ async def _send_to_channels(
 
 async def _queue_consumer(bot: Client) -> None:
     while True:
-        file_name: str = await _update_queue.get()
+        item = await _update_queue.get()
+        file_name, exclude_file_id = item if isinstance(item, tuple) else (item, None)
         try:
-            await _process_one_update(bot, file_name)
+            await _process_one_update(bot, file_name, exclude_file_id=exclude_file_id)
         except Exception:
             logger.exception("Unhandled error processing '%s'", file_name)
         finally:
@@ -537,8 +804,27 @@ async def _queue_consumer(bot: Client) -> None:
             await asyncio.sleep(SEND_DELAY)
 
 
-async def _process_one_update(bot: Client, file_name: str) -> None:
-    """Parse → dedup → IMDb → confidence check → format → send → record."""
+async def _process_one_update(
+    bot: Client,
+    file_name: str,
+    exclude_file_id: str | None = None,
+) -> None:
+    """Parse → dedup → already-in-DB check → IMDb → confidence/recent-year checks → format → send → record."""
+    try:
+        await _process_one_update_inner(bot, file_name, exclude_file_id=exclude_file_id)
+    finally:
+        # Sent, skipped or failed: it is no longer pending across a restart.
+        try:
+            await db.remove_pending_update(file_name)
+        except Exception:
+            logger.exception("Could not clear pending update '%s'", file_name)
+
+
+async def _process_one_update_inner(
+    bot: Client,
+    file_name: str,
+    exclude_file_id: str | None = None,
+) -> None:
     title, year, season, episode = parse_title_year_and_season(file_name)
 
     # Skip suspiciously short titles (likely parsing failure)
@@ -550,6 +836,19 @@ async def _process_one_update(bot: Client, file_name: str) -> None:
 
     if await db.check_announced_key(key):
         logger.debug("Duplicate, skipping: %s", key)
+        return
+
+    # ── Skip titles already added in the bot DB/catalog ───────────────────────
+    # (excluding the file that triggered this update, which was just saved)
+    if await _catalog_has_release(
+        targets=[(title, year)],
+        season=season,
+        episode=episode,
+        exclude_file_name=file_name,
+        exclude_file_id=exclude_file_id,
+    ):
+        logger.info("Already in bot DB, skipping update: '%s' (%s)", title, file_name)
+        await db.add_announced_key(key)
         return
 
     # ── IMDb search with year-stripped fallback ───────────────────────────────
@@ -575,6 +874,29 @@ async def _process_one_update(bot: Client, file_name: str) -> None:
         )
         return
 
+    # ── Recent-release gate: previous/current/next year only (dynamic) ───────
+    release_year = imdb.get("year") or year
+    if not _is_recent_release_year(release_year):
+        first_year, last_year = _release_year_window()
+        logger.info(
+            "Release year %s outside %s-%s window, skipping update: '%s' → '%s'",
+            release_year, first_year, last_year, title, imdb_title,
+        )
+        await db.add_announced_key(key)
+        return
+
+    # ── Canonical IMDb-title check (catches renamed/localised DB entries) ────
+    if await _catalog_has_release(
+        targets=[(imdb_title, imdb.get("year")), (title, year)],
+        season=season,
+        episode=episode,
+        exclude_file_name=file_name,
+        exclude_file_id=exclude_file_id,
+    ):
+        logger.info("Already in bot DB, skipping update: '%s' (%s)", imdb_title, file_name)
+        await db.add_announced_key(key)
+        return
+
     lang    = detect_language(file_name)
     quality = extract_quality(file_name)
     text, markup = await _build_update_message(bot, imdb, season=season, lang=lang)
@@ -590,20 +912,49 @@ async def _process_one_update(bot: Client, file_name: str) -> None:
         episode = episode,
     )
 
-    await _send_to_channels(bot, text, markup, display_name, key, list_entry=list_entry)
+    # Both catalog gates above passed (parsed title + canonical IMDb title,
+    # triggering file excluded): this release was not in the bot DB before.
+    await _send_to_channels(bot, text, markup, display_name, key, list_entry=list_entry, is_new_release=True)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  PUBLIC ENTRY POINT  (called from file-indexer / media handler)
 # ══════════════════════════════════════════════════════════════════════════════
 
-async def post_new_content_update(bot: Client, file_name: str) -> None:
+async def post_new_content_update(
+    bot: Client,
+    file_name: str,
+    exclude_file_id: str | None = None,
+) -> None:
     """Non-blocking. Enqueues file_name for serial processing."""
     global _queue_consumer_started
     if not _queue_consumer_started:
         asyncio.get_event_loop().create_task(_queue_consumer(bot))
         _queue_consumer_started = True
-    await _update_queue.put(file_name)
+    try:
+        # Saved before the in-memory queue so a restart cannot lose it.
+        await db.add_pending_update(file_name)
+    except Exception:
+        logger.exception("Could not record pending update '%s'", file_name)
+    await _update_queue.put((file_name, exclude_file_id))
+
+
+async def resume_pending_updates(bot: Client) -> None:
+    """Re-queue the files whose channel post a restart interrupted."""
+    global _queue_consumer_started
+    try:
+        pending = await db.get_pending_updates()
+    except Exception:
+        logger.exception('Could not read pending updates')
+        return
+    if not pending:
+        return
+    logger.info('Resuming %d pending channel update(s)', len(pending))
+    if not _queue_consumer_started:
+        asyncio.get_event_loop().create_task(_queue_consumer(bot))
+        _queue_consumer_started = True
+    for file_name in pending:
+        await _update_queue.put(file_name)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -871,13 +1222,26 @@ async def getdlink_confirm_callback(bot: Client, query) -> None:
         await query.answer()
         return
 
+    if await _catalog_has_release(
+        targets=[(base_name, imdb.get("year"))],
+        season=season,
+        episode=None,
+    ):
+        await query.edit_message_text(
+            f"⚠️ <b>{_esc(display_name)}</b> is already added in bot DB. Nothing sent."
+        )
+        await query.answer()
+        return
+
     _, clean_markup = await _build_update_message(bot, imdb, season=season, lang=None)
     list_entry = _format_daily_entry(
         display_name,
         year = str(imdb.get("year")) if imdb.get("year") else None,
         kind = "series" if season else imdb.get("kind"),
     )
-    sent = await _send_to_channels(bot, preview_text, clean_markup, display_name, imdb_key, list_entry=list_entry)
+    # The catalog gate above refused titles already in the DB, so a manual
+    # post reaching here is also actually new to the bot.
+    sent = await _send_to_channels(bot, preview_text, clean_markup, display_name, imdb_key, list_entry=list_entry, is_new_release=True)
 
     if sent:
         await query.edit_message_text(
@@ -1105,6 +1469,285 @@ async def _send_paginated_summary(bot: Client, cid: int, items: list[str]) -> No
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+#  OTT MOVIE LIST — today's releases as buttons, pinned where allowed
+#  (individual mode only; called by the nightly summary and by /ottlist)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _ott_list_text(titles: list[str]) -> str:
+    today = datetime.now(timezone.utc).date().isoformat()
+    count = len(titles)
+    noun = "title" if count == 1 else "titles"
+    return (
+        f"<blockquote><b>🍿 Today's OTT Movie List</b> <code>[{today}]</code>\n"
+        f"🎬 {count} new {noun} added today — tap a title to download 👇</blockquote>"
+    )
+
+
+async def _pin_ott_message(sent, chat_id: int) -> bool:
+    """Pin if we can. Telegram itself enforces permission (bot must be
+    admin with pin permission), so a failed pin simply means “no
+    permission here” — log it and move on, never fail the send."""
+    try:
+        await sent.pin()
+        return True
+    except Exception as exc:
+        logger.info(
+            "Could not pin OTT list in chat %s (bot needs admin with pin permission): %s",
+            chat_id, exc,
+        )
+        return False
+
+
+async def _ott_list_targets(bot: Client) -> tuple[list[int], list[int]]:
+    """(update channel ids, group ids with >= OTT_LIST_MIN_GROUP_MEMBERS).
+
+    Groups come from the registered-chats DB; member counts are fetched
+    live (skipped when the API cannot answer, e.g. bot not in the chat).
+    Disabled chats and duplicates of update channels are excluded.
+    """
+    channel_ids: list[int] = []
+    try:
+        channel_ids = [int(c) for c in await db.get_update_chat_ids()]
+    except Exception:
+        logger.exception("Failed to load update channel ids for OTT list")
+    seen = set(channel_ids)
+    banned = set(temp.BANNED_CHATS or [])
+
+    try:
+        chats = await db.get_all_chats()
+        chats = [c async for c in chats] if hasattr(chats, "__aiter__") else chats
+    except Exception:
+        logger.exception("Failed to load chats for OTT list")
+        chats = []
+
+    group_ids: list[int] = []
+    for chat in chats or []:
+        try:
+            cid = int(chat["id"])
+        except Exception:
+            continue
+        if cid in seen or cid in banned or cid >= 0:
+            continue
+        seen.add(cid)
+        try:
+            count = await bot.get_chat_members_count(cid)
+        except Exception:
+            logger.debug("OTT list: could not get member count for chat %s", cid, exc_info=True)
+            continue
+        if count >= OTT_LIST_MIN_GROUP_MEMBERS:
+            group_ids.append(cid)
+        await asyncio.sleep(SEND_DELAY)
+    return channel_ids, group_ids
+
+
+_OTT_ENTRY_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\|")
+# Bound the per-title catalog novelty searches at OTT-send time.
+OTT_LIST_MAX_CANDIDATES = 50
+
+
+def _ott_entry_cutoff(entry, fallback_day: str) -> float:
+    """Epoch of 00:00 UTC on the entry's announcement day (the ``YYYY-MM-DD|``
+    prefix recorded by ``_send_to_channels``; daily fallback entries use
+    today). Catalog files created before this were in the bot before the
+    announcement, so the title is not actually new."""
+    match = _OTT_ENTRY_RE.match(str(entry or ""))
+    day = match.group(1) if match else fallback_day
+    try:
+        return datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+    except Exception:
+        today = datetime.now(timezone.utc).date().isoformat()
+        return datetime.strptime(today, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+
+
+def _ott_created_before(doc, cutoff_epoch: float):
+    """True/False whether a catalog doc predates the cutoff, or ``None``
+    when ``created_at`` is missing/unparseable (caller fails open)."""
+    raw = _doc_value(doc, "created_at")
+    if raw is None:
+        return None
+    try:
+        if isinstance(raw, datetime):
+            moment = raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+            return moment.timestamp() < cutoff_epoch
+        if isinstance(raw, (int, float)):
+            return float(raw) < cutoff_epoch
+        text = str(raw).strip()
+        if not text:
+            return None
+        try:
+            return float(text) < cutoff_epoch
+        except ValueError:
+            pass
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment.timestamp() < cutoff_epoch
+    except Exception:
+        return None
+
+
+async def _ott_title_is_actually_new(title: str, cutoff_epoch: float) -> bool:
+    """Exclude titles that were already in the bot DB before their
+    announcement day. A same-release catalog file created before the
+    cutoff proves it existed before; today's own files (created on/after
+    the cutoff) do not. Search failure / missing ``created_at`` fails
+    open (include), matching the announcement gates' philosophy."""
+    t_title, t_year, t_season, t_episode = parse_title_year_and_season(title)
+    try:
+        files, _offset, _total = await get_search_results(
+            title, max_results=_CATALOG_CHECK_RESULTS, offset=0, fast=True
+        )
+    except Exception:
+        logger.exception("OTT novelty check failed for %r; including anyway", title)
+        return True
+    for doc in files or []:
+        raw_name = _doc_raw_name(doc)
+        if not raw_name:
+            continue
+        c_title, c_year, c_season, c_episode = parse_title_year_and_season(raw_name)
+        if not _is_same_catalog_release(
+            t_title, t_year, t_season, t_episode,
+            c_title, c_year, c_season, c_episode,
+        ):
+            continue
+        if _ott_created_before(doc, cutoff_epoch):
+            return False
+    return True
+
+
+async def _ott_new_titles(limit: int) -> tuple[list[str], int]:
+    """Titles for the OTT list: novelty-snapshotted entries first
+    (``db.get_ott_added()``, recorded only when the announcement catalog
+    check passed), falling back to ``db.get_daily_added()`` for entries
+    announced before snapshotting existed. Each candidate is re-verified
+    against the catalog's ``created_at`` so anything that provably
+    existed before its announcement day is skipped. Returns
+    ``(titles, skipped_existing_count)``."""
+    today = datetime.now(timezone.utc).date().isoformat()
+    try:
+        entries = await db.get_ott_added()
+    except Exception:
+        logger.exception("Failed to load OTT novelty entries; falling back to daily list")
+        entries = []
+    if not entries:
+        try:
+            entries = await db.get_daily_added()
+        except Exception:
+            logger.exception("Failed to load today's releases for OTT list")
+            entries = []
+
+    pairs: list[tuple[str, float]] = []
+    seen: set[str] = set()
+    for entry in entries or []:
+        clean = today_release_title(entry)
+        if not clean:
+            continue
+        key = clean.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        pairs.append((clean, _ott_entry_cutoff(entry, today)))
+
+    titles: list[str] = []
+    skipped = 0
+    for clean, cutoff in pairs[:OTT_LIST_MAX_CANDIDATES]:
+        if len(titles) >= limit:
+            break
+        if await _ott_title_is_actually_new(clean, cutoff):
+            titles.append(clean)
+        else:
+            skipped += 1
+            logger.info(
+                "OTT list: skipping %r — already in bot DB before its announcement day",
+                clean,
+            )
+    return titles, skipped
+
+
+async def send_ott_movie_list(bot: Client, titles: list[str] | None = None) -> dict:
+    """Send today's OTT list to the update channel(s) + 100+-member groups
+    and pin it wherever the bot has pin permission.
+
+    Only titles that are actually new to the bot are sent (see
+    ``_ott_new_titles``); passing ``titles`` explicitly bypasses the
+    novelty filter (internal callers normally pass ``None``).
+
+    Individual-mode feature: callers must not invoke this in grouped/manual
+    mode (the nightly summary only calls it in the individual branch, and
+    /ottlist refuses otherwise). Per-target failures are logged and skipped;
+    returns a stats dict: titles / skipped_existing / channels_sent /
+    groups_sent / pinned.
+    """
+    stats = {
+        "titles": 0, "skipped_existing": 0,
+        "channels_sent": 0, "groups_sent": 0, "pinned": 0,
+    }
+    if titles is None:
+        titles, stats["skipped_existing"] = await _ott_new_titles(OTT_LIST_MAX_TITLES)
+    else:
+        titles = list(titles)[:OTT_LIST_MAX_TITLES]
+    stats["titles"] = len(titles)
+    if not titles:
+        logger.info(
+            "OTT list: no actually-new titles to send (skipped_existing=%s)",
+            stats["skipped_existing"],
+        )
+        return stats
+
+    text = _ott_list_text(titles)
+    markup = InlineKeyboardMarkup(release_title_buttons(titles))
+    channel_ids, group_ids = await _ott_list_targets(bot)
+
+    targets = [(cid, False) for cid in channel_ids] + [(gid, True) for gid in group_ids]
+    for cid, is_group in targets:
+        try:
+            sent = await bot.send_message(
+                cid, text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=markup,
+                disable_web_page_preview=True,
+            )
+        except Exception as exc:
+            logger.warning("Failed sending OTT list to chat %s: %s", cid, exc)
+            continue
+        if is_group:
+            stats["groups_sent"] += 1
+        else:
+            stats["channels_sent"] += 1
+        if await _pin_ott_message(sent, cid):
+            stats["pinned"] += 1
+        await asyncio.sleep(SEND_DELAY)
+    logger.info("OTT list sent: %s", stats)
+    return stats
+
+
+@Client.on_message(filters.command("ottlist") & filters.user(ADMINS) & filters.private)
+async def ottlist_cmd(bot: Client, message) -> None:
+    """Manually send today's OTT list now (individual mode only)."""
+    if CHANNEL_SEND_MODE != "individual":
+        return await message.reply(
+            f"ℹ️ The OTT list is only sent in <b>individual</b> mode — current mode is "
+            f"<code>{CHANNEL_SEND_MODE}</code>, so it will not be sent in grouped/manual mode.",
+            parse_mode=ParseMode.HTML,
+        )
+    sts = await message.reply("⏳ Sending OTT list (only titles actually new to the bot) to update channel(s) and groups with 100+ members…")
+    stats = await send_ott_movie_list(bot)
+    if not stats["titles"]:
+        return await sts.edit_text(
+            "📭 No movies/series actually new to the bot today — nothing to send "
+            f"(skipped {stats['skipped_existing']} already-available title(s))."
+        )
+    await sts.edit_text(
+        "<b>✅ OTT list sent</b>\n"
+        f"🎬 Titles: <code>{stats['titles']}</code> (skipped already-in-DB: <code>{stats['skipped_existing']}</code>)\n"
+        f"📺 Update channels: <code>{stats['channels_sent']}</code> sent\n"
+        f"👥 Groups (100+ members): <code>{stats['groups_sent']}</code> sent\n"
+        f"📌 Pinned: <code>{stats['pinned']}</code> place(s)",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 #  BACKGROUND TASK: nightly summary
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -1131,6 +1774,16 @@ async def run_daily_summary(bot: Client) -> None:
                     items = await db.get_daily_added()
                     for cid in await db.get_update_chat_ids():
                         await _send_paginated_summary(bot, cid, items)
+                    # OTT list (today's releases as buttons) to the update
+                    # channel(s) + groups with 100+ members, pinned where
+                    # the bot has permission. Individual mode ONLY — the
+                    # grouped/manual branches below never send it. Runs
+                    # before clear_daily_added() so it still sees today's
+                    # titles; failures must not block the nightly cleanup.
+                    try:
+                        await send_ott_movie_list(bot)
+                    except Exception:
+                        logger.exception("Failed to send nightly OTT list")
 
                 else:
                     # Grouped: flush any partial batch that never hit GROUP_SIZE
@@ -1143,6 +1796,7 @@ async def run_daily_summary(bot: Client) -> None:
 
                 await db.mark_daily_summary_done(today)
                 await db.clear_daily_added()
+                await db.clear_ott_added()
                 last_summary_date = today
 
         await asyncio.sleep(60)

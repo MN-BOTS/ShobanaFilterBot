@@ -1,9 +1,12 @@
 # Kanged From @TroJanZheX
 #hyper link mode by mn-bots
 import asyncio
+import html
 import re
 import ast
 import math
+import secrets
+from datetime import datetime, timezone
 from urllib.parse import quote_plus
 from pyrogram.errors.exceptions.bad_request_400 import MediaEmpty, PhotoInvalidDimensions, WebpageMediaEmpty
 from Script import script
@@ -19,7 +22,7 @@ from info import (
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
 from pyrogram import Client, filters, enums
 from pyrogram.errors import FloodWait, UserIsBlocked, MessageNotModified, PeerIdInvalid
-from utils import INDEX_MESSAGE_LINK, get_size, is_subscribed, get_poster, search_gagala, temp, get_settings, save_group_settings, create_invite_links
+from utils import INDEX_MESSAGE_LINK, get_size, is_subscribed, get_poster, search_gagala, temp, get_settings, save_group_settings, create_invite_links, styled_button, append_file_group_links, file_link_buttons, get_fixed_request_group_link, strip_bot_mention as _strip_bot_mention, release_title_buttons, shorten_button_label, normalize_search_query, imdb_year_release_date, today_release_title, claim_no_result_report, mark_no_result_reported
 from database.users_chats_db import db
 from info import HYPER_MODE
 from database.ia_filterdb import Media, get_file_details, get_search_results
@@ -41,6 +44,10 @@ search_profile.configure(admin for admin in ADMINS if isinstance(admin, int))
 BUTTONS = {}
 _RESULT_TOKENS = {}
 _BACKGROUND_TASKS = set()
+# No-result "Report to Admin" tokens -> {requester_id, query, chat_id, ...}.
+# A token lives as long as its message (see _expire_no_result) and its
+# report can be used exactly once, only by the original requester.
+_NO_RESULT_REPORTS = {}
 MONGO_DB_CAP_BYTES = 536870912
 MONGO_DB_COUNT = len([u for u in (DATABASE_URI, DATABASE_URI2, DATABASE_URI3, DATABASE_URI4, DATABASE_URI5) if u])
 SPELL_CHECK = {}
@@ -71,6 +78,11 @@ async def _search_message_filter(_, __, message):
     if not message.text or message.text.startswith('/'):
         return False
     if message.chat.type != enums.ChatType.PRIVATE:
+        # CMT-style plain-text group search: any ordinary group message
+        # (e.g. "Aot", "Kgf 2026") is a movie query — no command, no @mention
+        # and no admin check. Whether Telegram delivers it to us at all is
+        # decided by BotFather Group Privacy / admin status (see
+        # temp.CAN_READ_ALL_GROUP_MESSAGES); if it reaches us, we search.
         return True
     # Leave indexing submissions and banned-user notices to their own handlers.
     return (
@@ -92,11 +104,15 @@ def _file_results(files, settings, *, separator):
         if HYPER_MODE:
             lines.append(f"📁 {size} - [{file.file_name}]({link})")
         elif settings['button']:
-            buttons.append([InlineKeyboardButton(f"📂[{size}]{separator}{file.file_name}", url=link)])
+            # Cap very long labels (head…tail keeps size + quality ending);
+            # Telegram buttons cannot scroll, and animating via edits would
+            # cost an API call per message per tick — not worth the flood risk.
+            label = shorten_button_label(f"📂[{size}]{separator}{file.file_name}", limit=48, tail=12)
+            buttons.append([styled_button(label, url=link, style="primary")])
         else:
             buttons.append([
-                InlineKeyboardButton(file.file_name, url=link),
-                InlineKeyboardButton(size, url=link),
+                styled_button(shorten_button_label(file.file_name, limit=42, tail=12), url=link, style="success"),
+                styled_button(size, url=link, style="danger"),
             ])
     return "\n".join(lines), buttons
 
@@ -113,7 +129,7 @@ async def _delete_user_search_message(message):
 async def _send_pm_search_redirect(message):
     text = PM_SEARCH_REDIRECT_TEXT.format(group_link=PM_SEARCH_GROUP_LINK)
     buttons = InlineKeyboardMarkup([[
-        InlineKeyboardButton("👇 Join / Open Group", url=PM_SEARCH_GROUP_LINK)
+        styled_button("👇 Join / Open Group", url=PM_SEARCH_GROUP_LINK, style="success")
     ]])
     await message.reply_text(
         text=text,
@@ -129,13 +145,46 @@ async def search_in_pm(client, message):
         return
     if not RANDOM_FSUB and not await is_subscribed(message.from_user.id, client):
         links = await create_invite_links(client)
-        buttons = [[InlineKeyboardButton("Join required channel", url=url)] for url in links.values()]
+        buttons = [[styled_button("📩 Request to Join", url=url, style="success")] for url in links.values()]
         return await message.reply_text(
-            "Join the required channels, then send the title again.",
+            f"{script.FSUB_PROMPT_TXT}\n\nAfter joining/requesting, send the title again.",
             reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
+            parse_mode=enums.ParseMode.HTML,
         )
     await apply_global_filter(client, message, require_fixed=RANDOM_FSUB)
     await auto_filter(client, message)
+
+
+async def admin_stats_text():
+    """Shared `/stats` text for the help-menu buttons (same as the command)."""
+    from database.ia_filterdb import Media as _Media, storage_report
+    from stats_report import render as render_storage, totals as storage_totals
+
+    users = await db.total_users_count()
+    chats = await db.total_chat_count()
+    rows = []
+    try:
+        rows = await storage_report(sample=0)  # collStats only: no caption sampling
+    except Exception:
+        rows = []
+    total, monsize = storage_totals(rows)
+    if total is None:
+        # A database did not answer: fall back to the slow, always-correct path.
+        total = await _Media.count_documents()
+        monsize = await db.get_db_size()
+    if DATABASE_URI:
+        databases = len(rows) or max(MONGO_DB_COUNT, 1)
+        free = get_size(max(0, (MONGO_DB_CAP_BYTES * databases) - monsize))
+    elif POSTGRES_STORAGE_LIMIT_BYTES > 0:
+        free = get_size(max(0, POSTGRES_STORAGE_LIMIT_BYTES - monsize))
+    else:
+        free = "Plan based (set POSTGRES_STORAGE_LIMIT_BYTES)"
+    text = script.STATUS_TXT.format(f"{total:,}", users, chats, get_size(monsize), free)
+    try:
+        text += render_storage(rows, MONGO_DB_CAP_BYTES if DATABASE_URI else None)
+    except Exception:
+        pass  # the per-database detail must never hide the totals
+    return text
 
 
 @Client.on_message((filters.group | filters.private) & filters.text & filters.incoming
@@ -149,6 +198,10 @@ async def give_filter(client, message):
             await _delete_user_search_message(message)
         return
 
+    # Plain text is the query ("Kgf"); only clean up a leading @BotUsername
+    # if a user mentioned the bot anyway, so that fallback also searches.
+    if message.text:
+        message.text = _strip_bot_mention(message.text)
     await manual_filters(client, message)
     await apply_global_filter(client, message)
     await auto_filter(client, message)
@@ -206,7 +259,7 @@ async def next_page(bot, query):
     if n_offset == 0:
         btn.append(
             [
-                InlineKeyboardButton("◀️ BACK", callback_data=f"next_{req}_{key}_{off_set}"),
+                styled_button("◀️ BACK", callback_data=f"next_{req}_{key}_{off_set}", style="danger"),
                 InlineKeyboardButton(f"📃 {math.ceil(int(offset) / 10) + 1} / {math.ceil(total / 10)}", callback_data="pages")
             ]
         )
@@ -214,15 +267,15 @@ async def next_page(bot, query):
         btn.append(
             [
                 InlineKeyboardButton(f"📃 {math.ceil(int(offset) / 10) + 1} / {math.ceil(total / 10)}", callback_data="pages"),
-                InlineKeyboardButton("NEXT ▶️", callback_data=f"next_{req}_{key}_{n_offset}")
+                styled_button("NEXT ▶️", callback_data=f"next_{req}_{key}_{n_offset}", style="success")
             ]
         )
     else:
         btn.append(
             [
-                InlineKeyboardButton("◀️ BACK", callback_data=f"next_{req}_{key}_{off_set}"),
+                styled_button("◀️ BACK", callback_data=f"next_{req}_{key}_{off_set}", style="danger"),
                 InlineKeyboardButton(f"📃 {math.ceil(int(offset) / 10) + 1} / {math.ceil(total / 10)}", callback_data="pages"),
-                InlineKeyboardButton("NEXT ▶️", callback_data=f"next_{req}_{key}_{n_offset}")
+                styled_button("NEXT ▶️", callback_data=f"next_{req}_{key}_{n_offset}", style="success")
             ]
         )
 
@@ -271,8 +324,188 @@ async def advantage_spoll_choker(bot, query):
         result = (movie, files, offset, total_results, search_time)
         await auto_filter(bot, query, result)
     else:
-        result = await query.message.edit(script.MOV_NT_FND)
-        _run_in_background(_delete_later(result, 10))
+        text, markup, token, _titles = await _build_no_result(
+            bot, query.message.chat, original.id if original else query.message.id,
+            movie, query.from_user.id, user_mention=query.from_user.mention,
+        )
+        result = await query.message.edit(
+            text,
+            reply_markup=markup,
+            parse_mode=enums.ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+        _run_in_background(_expire_no_result(result, token))
+
+
+@Client.on_callback_query(filters.regex(r"^norep"))
+async def no_result_report_callback(bot, query):
+    """One-time Report-to-Admin button on no-result messages.
+
+    Only the user who sent the original movie request may report, and only
+    once: the token is burned as soon as admins are notified, and the
+    button is then replaced with a non-reporting “✅ Reported” button.
+    """
+    if query.data == "norep_done":
+        return await query.answer("✅ Already reported to admins. Please wait — we will add it soon.", show_alert=True)
+    token = query.data.split("#", 1)[1] if "#" in query.data else ""
+    status, record = claim_no_result_report(_NO_RESULT_REPORTS, token, query.from_user.id)
+    if status == "not_found":
+        return await query.answer("⌛ This report button has expired. Please send the movie name again.", show_alert=True)
+    if status == "not_requester":
+        return await query.answer("🚫 Only the person who requested this movie can report it.", show_alert=True)
+    if status == "already_reported":
+        return await query.answer("✅ Already reported to admins. Please wait — we will add it soon.", show_alert=True)
+    # Confirm before sending to admins: only released OTT titles / movies
+    # from 1990 onwards are reportable. Garbage queries (usernames, symbols,
+    # upcoming or pre-1990 titles) are refused here and never reach admins;
+    # the token is NOT burned, so a corrected search can still report.
+    eligible, confirmed_title, reason = await _check_reportable(record.get("query") or "")
+    if eligible is False:
+        return await query.answer(f"🚫 {reason}", show_alert=True)
+    if confirmed_title:
+        record["confirmed_title"] = confirmed_title
+    elif eligible is None:
+        record["verify_note"] = "Could not verify on IMDb right now"
+    # Burn the token first so a double-click/race cannot report twice; give
+    # it back only if no admin could be reached at all.
+    mark_no_result_reported(_NO_RESULT_REPORTS, token)
+    delivered = await _notify_admins_of_report(bot, record)
+    if not delivered:
+        record["reported"] = False
+        return await query.answer("⚠️ Could not reach the admins right now. Please try again in a bit.", show_alert=True)
+    await query.answer("✅ Reported to admins. Thank you!")
+    try:
+        rows = release_title_buttons(record.get("titles") or [])
+        rows.append(_report_button_row(reported=True))
+        await query.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup(rows))
+    except Exception:
+        logger.debug("Failed to update reported button markup", exc_info=True)
+
+
+async def _db_spelling_suggestions(normalized, limit=8):
+    """DB-based fallback titles when ayyo-db has no suggestion: search the
+    catalog by the longest tokens / token phrase and clean file names into
+    display titles (e.g. "Hellow Kadhal" -> token "Kadhal" finds the
+    "Hello Kadhal ..." files already saved)."""
+    titles = []
+    seen = set()
+
+    def _add(raw_name):
+        clean = today_release_title(raw_name)
+        if not clean:
+            return
+        key = clean.lower()
+        if key in seen or key == normalized.lower():
+            return
+        seen.add(key)
+        titles.append(clean)
+
+    tokens = [t for t in normalized.split() if len(t) >= 3]
+    queries = []
+    phrase = " ".join(t for t in normalized.split() if len(t) > 2)
+    if phrase and phrase != normalized:
+        queries.append(phrase)
+    for token in sorted(tokens, key=len, reverse=True)[:3]:
+        if token not in queries:
+            queries.append(token)
+    for candidate in queries:
+        if len(titles) >= limit:
+            break
+        try:
+            files, _offset, _total = await get_search_results(
+                candidate, offset=0, filter=True, fast=True, max_results=10
+            )
+        except Exception:
+            logger.debug("DB spelling search failed for %r", candidate, exc_info=True)
+            continue
+        for doc in files or []:
+            _add(getattr(doc, "file_name", "") or "")
+            if len(titles) >= limit:
+                break
+    return titles[:limit]
+
+
+@Client.on_callback_query(filters.regex(r"^rsp#"))
+async def get_right_spelling_callback(bot, query):
+    """✅ Get Right Spelling button on no-result messages.
+
+    Shows possible titles from ayyo-db (via ``get_poster(bulk=True)`` —
+    the same suggestions the automatic spell-check uses), falling back to
+    DB-based titles. Selecting one reuses the existing ``spol`` flow,
+    which searches that movie. Only the original requester may click.
+    """
+    token = query.data.split("#", 1)[1] if "#" in query.data else ""
+    record = _NO_RESULT_REPORTS.get(token)
+    if record is None:
+        return await query.answer("⌛ This button has expired. Please send the movie name again.", show_alert=True)
+    if query.from_user.id != record.get("requester_id"):
+        return await query.answer("🚫 Only the person who searched can use this.", show_alert=True)
+    try:
+        await query.answer("🔎 Finding the right spelling…")
+    except Exception:
+        pass
+
+    normalized = normalize_search_query(record.get("query") or "")
+    titles = []
+    try:
+        movies = await asyncio.wait_for(get_poster(normalized, bulk=True), timeout=5)
+    except Exception:
+        logger.debug("ayyo-db spelling lookup failed for %r", normalized, exc_info=True)
+        movies = None
+    if movies:
+        seen = set()
+        for movie in movies:
+            title = str(movie.get("title") or "").strip() if isinstance(movie, dict) else ""
+            if title and title.lower() not in seen and title.lower() != normalized.lower():
+                seen.add(title.lower())
+                titles.append(title)
+    if not titles:
+        titles = await _db_spelling_suggestions(normalized)
+    if not titles:
+        try:
+            await query.answer(
+                "😕 No similar titles found in IMDb/DB. Check the spelling, try Google Search below, or Report to Admin.",
+                show_alert=True,
+            )
+        except Exception:
+            pass
+        return
+
+    original = query.message.reply_to_message
+    if original is None:
+        try:
+            original = await bot.get_messages(query.message.chat.id, record.get("message_id"))
+        except Exception:
+            original = query.message
+    chat_id = query.message.chat.id
+    key = (chat_id, original.id)
+    SPELL_CHECK[key] = titles
+    requester_id = record["requester_id"]
+    btn = [
+        [styled_button(text=title.strip(), callback_data=f"spol#{requester_id}#{index}", style="primary")]
+        for index, title in enumerate(titles)
+    ]
+    btn.append([styled_button(text="✘ ᴄʟᴏsᴇ ✘", callback_data=f"spol#{requester_id}#close_spellcheck", style="danger")])
+
+    # Replace this token's previous suggestion message instead of stacking.
+    previous_id = record.get("spelling_msg_id")
+    if previous_id:
+        try:
+            await bot.delete_messages(chat_id, previous_id)
+        except Exception:
+            logger.debug("Failed to delete previous spelling suggestions", exc_info=True)
+
+    sent = await bot.send_message(
+        chat_id,
+        "<blockquote><b>Spelling Mistake Bro ‼️\n\nDon't worry 😊 Choose the correct one 👇</b></blockquote>",
+        reply_markup=InlineKeyboardMarkup(btn),
+        parse_mode=enums.ParseMode.HTML,
+        reply_to_message_id=original.id,
+        disable_web_page_preview=True,
+    )
+    record["spelling_msg_id"] = sent.id
+    record["spelling_shown"] = True
+    _run_in_background(_expire_spell_check(sent, key, titles))
 
 
 @Client.on_callback_query()
@@ -285,12 +518,22 @@ async def cb_handler(client: Client, query: CallbackQuery):
         from plugins.catalog_duplicates import handle_duplicate_confirmation
 
         return await handle_duplicate_confirmation(client, query)
-    if query.data == "close_data":
-        await query.message.delete()
-    elif query.data == "delallconfirm":
-        userid = query.from_user.id
-        chat_type = query.message.chat.type
+    if query.data.startswith('mig:'):
+        from plugins.migrate import migrate_callback
 
+        return await migrate_callback(client, query)
+    if query.data.startswith('storage:'):
+        # This catch-all is registered before later plugin files, so their own
+        # decorators never see the update: route explicitly, like dedup.
+        from plugins.storage import storage_action
+
+        return await storage_action(client, query)
+    elif query.data.startswith(('norep', 'rsp#')):
+        # Safety net: the dedicated handlers above should win first, but route
+        # explicitly too so registration order can never shadow them.
+        if query.data.startswith('rsp#'):
+            return await get_right_spelling_callback(client, query)
+        return await no_result_report_callback(client, query)
         if chat_type == enums.ChatType.PRIVATE:
             grpid = await active_connection(str(userid))
             if grpid is not None:
@@ -549,11 +792,15 @@ async def cb_handler(client: Client, query: CallbackQuery):
         if f_caption is None:
             f_caption = f"{title}"
         await query.answer()
+        group2_link = await get_fixed_request_group_link(client)
+        f_caption = append_file_group_links(f_caption, group2_link)
         await client.send_cached_media(
             chat_id=query.from_user.id,
             file_id=file_id,
             caption=f_caption,
-            protect_content=True if ident == 'checksubp' else False
+            protect_content=True if ident == 'checksubp' else False,
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=file_link_buttons(group2_link)
         )
     elif query.data == "pages":
         await query.answer()
@@ -569,15 +816,15 @@ async def cb_handler(client: Client, query: CallbackQuery):
         
     elif query.data == "start":
         buttons = [[
-            InlineKeyboardButton('ᴀᴅᴅ ᴍᴇ ᴛᴏ ʏᴏᴜʀ ɢʀᴏᴜᴘs', url=f'http://t.me/{temp.U_NAME}?startgroup=true')
+            styled_button('ᴀᴅᴅ ᴍᴇ ᴛᴏ ʏᴏᴜʀ ɢʀᴏᴜᴘs', url=f'http://t.me/{temp.U_NAME}?startgroup=true', style='primary')
             ],[
-            InlineKeyboardButton('ʜᴇʟᴘ', callback_data='help'),
-            InlineKeyboardButton('ᴀʙᴏᴜᴛ', callback_data='about')
+            styled_button('ʜᴇʟᴘ', callback_data='help', style='success'),
+            styled_button('ᴀʙᴏᴜᴛ', callback_data='about', style='danger')
         ],[
-             InlineKeyboardButton(f'ᴏᴛᴛ ᴜᴘᴅᴀᴛᴇs​', url='https://t.me/new_ott_movies3'),
-             InlineKeyboardButton(f'ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ', url='https://t.me/mn_movies2')
+             styled_button(f'ᴏᴛᴛ ᴜᴘᴅᴀᴛᴇs​', url='https://t.me/new_ott_movies3', style='primary'),
+             styled_button(f'ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ', url='https://t.me/mn_movies2', style='danger')
          ],[
-            InlineKeyboardButton('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot')
+            styled_button('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot', style='success')
             ]]
         reply_markup = InlineKeyboardMarkup(buttons)
         await query.message.edit_text(
@@ -588,18 +835,18 @@ async def cb_handler(client: Client, query: CallbackQuery):
         await query.answer('Piracy Is Crime')
     elif query.data == "help":
         buttons = [[
-            InlineKeyboardButton('◀️ Pʀᴇᴠ', callback_data='help_page_5'),
+            styled_button('◀️ Pʀᴇᴠ', callback_data='help_page_5', style='danger'),
             InlineKeyboardButton('1/6', callback_data='pages'),
-            InlineKeyboardButton('Nᴇxᴛ ▶️', callback_data='help_page_1')
+            styled_button('Nᴇxᴛ ▶️', callback_data='help_page_1', style='success')
         ], [
-            InlineKeyboardButton('Mᴀɴᴜᴀʟ Fɪʟᴛᴇʀ', callback_data='manuelfilter'),
-            InlineKeyboardButton('Aᴜᴛᴏ Fɪʟᴛᴇʀ', callback_data='autofilter')
+            styled_button('Mᴀɴᴜᴀʟ Fɪʟᴛᴇʀ', callback_data='manuelfilter', style='success'),
+            styled_button('Aᴜᴛᴏ Fɪʟᴛᴇʀ', callback_data='autofilter', style='primary')
         ], [
-            InlineKeyboardButton('Cᴏɴɴᴇᴄᴛɪᴏɴ', callback_data='coct'),
-            InlineKeyboardButton('Exᴛʀᴀ Tʜɪɴɢs', callback_data='extra')
+            styled_button('Cᴏɴɴᴇᴄᴛɪᴏɴ', callback_data='coct', style='danger'),
+            styled_button('Exᴛʀᴀ Tʜɪɴɢs', callback_data='extra', style='success')
         ], [
-            InlineKeyboardButton('Hᴏᴍᴇ', callback_data='start'),
-            InlineKeyboardButton('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot')
+            styled_button('Hᴏᴍᴇ', callback_data='start', style='primary'),
+            styled_button('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot', style='success')
         ]]
         reply_markup = InlineKeyboardMarkup(buttons)
         await query.message.edit_text(
@@ -621,18 +868,18 @@ async def cb_handler(client: Client, query: CallbackQuery):
         next_page = (page + 1) % total_pages
 
         buttons = [[
-            InlineKeyboardButton('◀️ Pʀᴇᴠ', callback_data=f'help_page_{prev_page}'),
+            styled_button('◀️ Pʀᴇᴠ', callback_data=f'help_page_{prev_page}', style='danger'),
             InlineKeyboardButton(f'{page + 1}/{total_pages}', callback_data='pages'),
-            InlineKeyboardButton('Nᴇxᴛ ▶️', callback_data=f'help_page_{next_page}')
+            styled_button('Nᴇxᴛ ▶️', callback_data=f'help_page_{next_page}', style='success')
         ], [
-            InlineKeyboardButton('Mᴀɴᴜᴀʟ Fɪʟᴛᴇʀ', callback_data='manuelfilter'),
-            InlineKeyboardButton('Aᴜᴛᴏ Fɪʟᴛᴇʀ', callback_data='autofilter')
+            styled_button('Mᴀɴᴜᴀʟ Fɪʟᴛᴇʀ', callback_data='manuelfilter', style='success'),
+            styled_button('Aᴜᴛᴏ Fɪʟᴛᴇʀ', callback_data='autofilter', style='primary')
         ], [
-            InlineKeyboardButton('Cᴏɴɴᴇᴄᴛɪᴏɴ', callback_data='coct'),
-            InlineKeyboardButton('Exᴛʀᴀ Tʜɪɴɢs', callback_data='extra')
+            styled_button('Cᴏɴɴᴇᴄᴛɪᴏɴ', callback_data='coct', style='danger'),
+            styled_button('Exᴛʀᴀ Tʜɪɴɢs', callback_data='extra', style='success')
         ], [
-            InlineKeyboardButton('Hᴏᴍᴇ', callback_data='start'),
-            InlineKeyboardButton('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot')
+            styled_button('Hᴏᴍᴇ', callback_data='start', style='primary'),
+            styled_button('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot', style='success')
         ]]
         reply_markup = InlineKeyboardMarkup(buttons)
         await query.message.edit_text(
@@ -642,8 +889,8 @@ async def cb_handler(client: Client, query: CallbackQuery):
         )
     elif query.data == "about":
         buttons = [[
-            InlineKeyboardButton('ʙᴀᴄᴋ', callback_data='start'),
-            InlineKeyboardButton('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot')
+            styled_button('ʙᴀᴄᴋ', callback_data='start', style='primary'),
+            styled_button('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot', style='success')
             ]]
         reply_markup = InlineKeyboardMarkup(buttons)
         await query.message.edit_text(
@@ -653,8 +900,8 @@ async def cb_handler(client: Client, query: CallbackQuery):
         )
     elif query.data == "source":
         buttons = [[
-            InlineKeyboardButton('ʙᴀᴄᴋ', callback_data='about'),
-            InlineKeyboardButton('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot')
+            styled_button('ʙᴀᴄᴋ', callback_data='about', style='primary'),
+            styled_button('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot', style='success')
         ]]
         reply_markup = InlineKeyboardMarkup(buttons)
         await query.message.edit_text(
@@ -664,9 +911,9 @@ async def cb_handler(client: Client, query: CallbackQuery):
         )
     elif query.data == "manuelfilter":
         buttons = [[
-            InlineKeyboardButton('ʙᴀᴄᴋ', callback_data='help'),
-            InlineKeyboardButton('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot'),
-            InlineKeyboardButton('ʙᴜᴛᴛᴏɴ', callback_data='button')
+            styled_button('ʙᴀᴄᴋ', callback_data='help', style='primary'),
+            styled_button('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot', style='success'),
+            styled_button('ʙᴜᴛᴛᴏɴ', callback_data='button', style='danger')
         ]]
         reply_markup = InlineKeyboardMarkup(buttons)
         await query.message.edit_text(
@@ -676,8 +923,8 @@ async def cb_handler(client: Client, query: CallbackQuery):
         )
     elif query.data == "button":
         buttons = [[
-           InlineKeyboardButton('ʙᴀᴄᴋ', callback_data='help'),
-            InlineKeyboardButton('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot')
+           styled_button('ʙᴀᴄᴋ', callback_data='help', style='primary'),
+            styled_button('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot', style='success')
         ]]
         reply_markup = InlineKeyboardMarkup(buttons)
         await query.message.edit_text(
@@ -687,8 +934,8 @@ async def cb_handler(client: Client, query: CallbackQuery):
         )
     elif query.data == "autofilter":
         buttons = [[
-           InlineKeyboardButton('ʙᴀᴄᴋ', callback_data='help'),
-            InlineKeyboardButton('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot')
+           styled_button('ʙᴀᴄᴋ', callback_data='help', style='primary'),
+            styled_button('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot', style='success')
         ]]
         reply_markup = InlineKeyboardMarkup(buttons)
         await query.message.edit_text(
@@ -698,8 +945,8 @@ async def cb_handler(client: Client, query: CallbackQuery):
         )
     elif query.data == "coct":
         buttons = [[
-             InlineKeyboardButton('ʙᴀᴄᴋ', callback_data='help'),
-            InlineKeyboardButton('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot')
+             styled_button('ʙᴀᴄᴋ', callback_data='help', style='primary'),
+            styled_button('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot', style='success')
         ]]
         reply_markup = InlineKeyboardMarkup(buttons)
         await query.message.edit_text(
@@ -709,9 +956,9 @@ async def cb_handler(client: Client, query: CallbackQuery):
         )
     elif query.data == "extra":
         buttons = [[
-            InlineKeyboardButton('ʙᴀᴄᴋ', callback_data='help'),
-            InlineKeyboardButton('ᴀᴅᴍɪɴ', callback_data='admin'),
-            InlineKeyboardButton('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot')
+            styled_button('ʙᴀᴄᴋ', callback_data='help', style='primary'),
+            styled_button('ᴀᴅᴍɪɴ', callback_data='admin', style='danger'),
+            styled_button('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot', style='success')
         ]]
         reply_markup = InlineKeyboardMarkup(buttons)
         await query.message.edit_text(
@@ -721,8 +968,8 @@ async def cb_handler(client: Client, query: CallbackQuery):
         )
     elif query.data == "admin":
         buttons = [[
-            InlineKeyboardButton('ʙᴀᴄᴋ', callback_data='help'),
-            InlineKeyboardButton('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot')
+            styled_button('ʙᴀᴄᴋ', callback_data='help', style='primary'),
+            styled_button('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot', style='success')
         ]]
         reply_markup = InlineKeyboardMarkup(buttons)
         await query.message.edit_text(
@@ -732,54 +979,28 @@ async def cb_handler(client: Client, query: CallbackQuery):
         )
     elif query.data == "stats":
         buttons = [[
-            InlineKeyboardButton('ʙᴀᴄᴋ', callback_data='help'),
+            styled_button('ʙᴀᴄᴋ', callback_data='help', style='primary'),
             InlineKeyboardButton('♻️', callback_data='rfrsh'),
-            InlineKeyboardButton('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot')
+            styled_button('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot', style='success')
         ]]
         reply_markup = InlineKeyboardMarkup(buttons)
-        total = await Media.count_documents()
-        users = await db.total_users_count()
-        chats = await db.total_chat_count()
-        monsize = await db.get_db_size()
-        if DATABASE_URI:
-            free_value = max(0, (MONGO_DB_CAP_BYTES * max(MONGO_DB_COUNT, 1)) - monsize)
-            free = get_size(free_value)
-        else:
-            if POSTGRES_STORAGE_LIMIT_BYTES > 0:
-                free_value = max(0, POSTGRES_STORAGE_LIMIT_BYTES - monsize)
-                free = get_size(free_value)
-            else:
-                free = "Plan based (set POSTGRES_STORAGE_LIMIT_BYTES)"
-        monsize = get_size(monsize)
+        status_text = await admin_stats_text()
         await query.message.edit_text(
-            text=script.STATUS_TXT.format(total, users, chats, monsize, free),
+            text=status_text,
             reply_markup=reply_markup,
             parse_mode=enums.ParseMode.HTML
         )
     elif query.data == "rfrsh":
         await query.answer("Refreshing database stats")
         buttons = [[
-            InlineKeyboardButton('ʙᴀᴄᴋ', callback_data='help'),
+            styled_button('ʙᴀᴄᴋ', callback_data='help', style='primary'),
             InlineKeyboardButton('♻️', callback_data='rfrsh'),
-            InlineKeyboardButton('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot')
+            styled_button('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot', style='success')
         ]]
         reply_markup = InlineKeyboardMarkup(buttons)
-        total = await Media.count_documents()
-        users = await db.total_users_count()
-        chats = await db.total_chat_count()
-        monsize = await db.get_db_size()
-        if DATABASE_URI:
-            free_value = max(0, (MONGO_DB_CAP_BYTES * max(MONGO_DB_COUNT, 1)) - monsize)
-            free = get_size(free_value)
-        else:
-            if POSTGRES_STORAGE_LIMIT_BYTES > 0:
-                free_value = max(0, POSTGRES_STORAGE_LIMIT_BYTES - monsize)
-                free = get_size(free_value)
-            else:
-                free = "Plan based (set POSTGRES_STORAGE_LIMIT_BYTES)"
-        monsize = get_size(monsize)
+        status_text = await admin_stats_text()
         await query.message.edit_text(
-            text=script.STATUS_TXT.format(total, users, chats, monsize, free),
+            text=status_text,
             reply_markup=reply_markup,
             parse_mode=enums.ParseMode.HTML
         )
@@ -884,6 +1105,167 @@ async def _expire_spell_check(message, key, movies):
             SPELL_CHECK.pop(key, None)
 
 
+async def _expire_no_result(message, token):
+    try:
+        await _delete_later(message, 300)
+    finally:
+        if token:
+            _NO_RESULT_REPORTS.pop(token, None)
+
+
+def _report_button_row(token=None, *, reported=False):
+    if reported:
+        return [styled_button("✅ Reported to Admin", callback_data="norep_done", style="success")]
+    return [styled_button("🚨 Report to Admin", callback_data=f"norep#{token}", style="danger")]
+
+
+async def _build_no_result(client, chat, message_id, query, requester_id, *, extra_rows=None, user_mention=None):
+    """Improved no-result payload: text + a one-time Report button (only
+    when the requester is a known user), plus any caller-provided extra
+    button rows (e.g. spell-check language/Google rows).
+
+    Today's-release buttons deliberately do NOT belong here — the OTT list
+    is sent separately to the update channel + big groups by
+    ``plugins/new_updates.py`` (individual mode only).
+
+    Returns ``(text, markup, token, titles)`` (titles is always ``[]`` now,
+    kept for the report-callback rebuild). A report token is registered in
+    ``_NO_RESULT_REPORTS``; it expires with the message (300s).
+    """
+    text = script.SPOLL_NOT_FND.replace("{query}", html.escape(query or ""))
+    rows = []
+    token = None
+    # Row 1 placeholder is filled below once the token exists; Google gets
+    # row 2. Order: Get Right Spelling / Google Search / Report to Admin.
+    normalized = normalize_search_query(query or "")
+    if requester_id:
+        token = secrets.token_hex(6)
+        _NO_RESULT_REPORTS[token] = {
+            "requester_id": requester_id,
+            "query": query or "",
+            "chat_id": chat.id,
+            "chat_title": getattr(chat, "title", None) or getattr(chat, "first_name", None) or "Private chat",
+            "username": getattr(chat, "username", None),
+            "message_id": message_id,
+            "titles": [],
+            "reported": False,
+            "user_mention": user_mention or f"User {requester_id}",
+        }
+    if token:
+        rows.append([styled_button("✅ Get Right Spelling", callback_data=f"rsp#{token}", style="primary")])
+    if normalized:
+        # quote_plus percent-encodes unicode/emoji/newlines; Telegram rejects
+        # raw non-ASCII button URLs with BUTTON_URL_INVALID.
+        rows.append([styled_button(
+            "🔍 Google Search",
+            url=f"https://www.google.com/search?q={quote_plus(normalized)}",
+            style="primary",
+        )])
+    if token:
+        rows.append(_report_button_row(token))
+    if extra_rows:
+        rows.extend(extra_rows)
+    markup = InlineKeyboardMarkup(rows) if rows else None
+    return text, markup, token, []
+
+
+async def _send_no_result(client, msg, *, extra_rows=None):
+    """Send the improved no-result message as a reply to the search message."""
+    requester_id = msg.from_user.id if getattr(msg, "from_user", None) else 0
+    mention = msg.from_user.mention if getattr(msg, "from_user", None) else None
+    text, markup, token, _titles = await _build_no_result(
+        client, msg.chat, msg.id, msg.text, requester_id,
+        extra_rows=extra_rows, user_mention=mention,
+    )
+    sent = await msg.reply_text(
+        text=text,
+        reply_markup=markup,
+        parse_mode=enums.ParseMode.HTML,
+        reply_to_message_id=msg.id,
+        disable_web_page_preview=True,
+    )
+    _run_in_background(_expire_no_result(sent, token))
+    return sent
+
+
+async def _check_reportable(raw_query):
+    """Confirm a reported title is worth sending to admins.
+
+    Returns ``(eligible, confirmed_title, reason)``:
+    - ``True`` + ``"Title (Year)"`` when IMDb (ayyo-db via ``get_poster``)
+      has a match that is already released and from 1990 onwards;
+    - ``False`` + reason when definitively not reportable (too short,
+      lone @mention/username, no IMDb match, upcoming release, pre-1990);
+    - ``None`` when verification was unavailable (IMDb error/timeout) —
+      caller may still send, flagged in the admin DM.
+    """
+    normalized = normalize_search_query(raw_query or "")
+    raw = str(raw_query or "").strip()
+    if len(normalized) < 3:
+        return False, None, "Send a movie/series name to report (that looks like a username or symbols)."
+    if raw.startswith("@") and len(raw.split()) == 1:
+        return False, None, "That looks like a username/mention, not a movie name."
+    try:
+        imdb = await asyncio.wait_for(get_poster(normalized), timeout=6)
+    except Exception:
+        logger.debug("Report IMDb verification unavailable for %r", normalized, exc_info=True)
+        return None, None, None
+    if not imdb:
+        return False, None, "No IMDb match — please try ✅ Get Right Spelling first; reports are only for released titles."
+    title = str(imdb.get("title") or normalized).strip()
+    year, release_date = imdb_year_release_date(imdb)
+    today = datetime.now(timezone.utc).date()
+    if release_date is not None and release_date > today:
+        return False, None, f"“{title}” is not released yet (upcoming). Reports are for already-released OTT titles."
+    if year is not None and year < 1990:
+        return False, None, "Reports are for released OTT titles / movies from 1990 onwards."
+    confirmed = f"{title} ({year})" if year else title
+    return True, confirmed, None
+
+
+async def _notify_admins_of_report(client, record):
+    """DM every bot admin about a reported missing title. Returns how many
+    admins were actually reached (0 = nobody, caller should not burn the
+    one-time report)."""
+    # Show the cleaned searched name (no symbols/usernames), plus the
+    # IMDb-confirmed real title when verification found one — e.g. user
+    # typed "Hellow kadhal", admins see the movie name was "Hello Kadhal".
+    display_query = normalize_search_query(record.get("query") or "") or str(record.get("query") or "?")
+    query = html.escape(display_query)
+    confirmed_line = ""
+    if record.get("confirmed_title"):
+        confirmed_line = f"✅ The movie name was: <code>{html.escape(str(record['confirmed_title']))}</code>\n"
+    elif record.get("verify_note"):
+        confirmed_line = f"⚠️ {html.escape(str(record['verify_note']))}\n"
+    mention = record.get("user_mention") or f"User {record.get('requester_id')}"
+    chat_label = html.escape(str(record.get("chat_title") or "Private chat"))
+    link_line = ""
+    if record.get("username") and record.get("message_id"):
+        link_line = f"\n🔗 Request message: https://t.me/{record['username']}/{record['message_id']}"
+    when = datetime.now(timezone.utc).strftime("%d %b %Y, %H:%M UTC")
+    text = (
+        "<blockquote><b>🚨 Movie not found — user report</b>\n"
+        f"🎬 Movie: <code>{query}</code>\n"
+        f"{confirmed_line}"
+        f"👤 Requested by: {mention} (<code>{record.get('requester_id')}</code>)\n"
+        f"💬 Chat: {chat_label} (<code>{record.get('chat_id')}</code>){link_line}\n"
+        f"🕐 {when}</blockquote>\n"
+        "<blockquote>ℹ️ Admins: please add this title to the database if it is already released, then reply to the user.</blockquote>"
+    )
+    delivered = 0
+    for admin in ADMINS:
+        try:
+            target = int(admin)
+        except (TypeError, ValueError):
+            target = admin  # "@username" form
+        try:
+            await client.send_message(target, text, parse_mode=enums.ParseMode.HTML, disable_web_page_preview=True)
+            delivered += 1
+        except Exception:
+            logger.debug("Failed to notify admin %r about a missing-title report", admin, exc_info=True)
+    return delivered
+
+
 async def auto_filter(client, msg, spoll=False):
     search_stats = None
     search_started = None
@@ -891,21 +1273,33 @@ async def auto_filter(client, msg, spoll=False):
         message = msg
         settings = await _search_settings(message.chat)
         if message.text.startswith("/"): return  # ignore commands
-        if re.findall(r"((^\/|^,|^!|^\.|^[\U0001F600-\U000E007F]).*)", message.text):
+        if message.text.strip().lower().startswith(("mongodb://", "mongodb+srv://")):
+            return  # a connection string for /migrate, not a title
+        # Ignore special symbols when searching: "O.M: Operation Mole",
+        # "#Kannada" etc. must match how files are saved ("O M ...").
+        # A lone "@username" is a mention, not a movie query — ignore it
+        # entirely so it can never become a bogus report either.
+        raw_text = message.text.strip()
+        if raw_text.startswith("@") and len(raw_text.split()) == 1:
             return
-        if 2 < len(message.text) < 100:
-            search = message.text
+        normalized = normalize_search_query(message.text)
+        if 2 < len(normalized) < 100:
+            search = normalized
+            try:
+                from search_prefetch import remember as _remember_search
+                _remember_search(search)
+            except Exception:
+                pass
             search_stats = {} if search_profile.is_admin(message.from_user) else None
             search_started = search_profile.start()
             files, offset, total_results, search_time = await get_search_results(
                 search.lower(), offset=0, filter=True, fast=True, return_time=True, stats=search_stats
             )
-            search_profile.log(message.from_user, search.lower(), search_stats, search_started, len(files))
             if not files:
                 if settings["spell_check"]:
                     return await advantage_spell_chok(client, msg)
                 if message.chat.type == enums.ChatType.PRIVATE:
-                    return await message.reply_text("No matching files found. Try another title.")
+                    return await _send_no_result(client, msg)
                 return
         else:
             return
@@ -926,12 +1320,17 @@ async def auto_filter(client, msg, spoll=False):
         req = message.from_user.id if message.from_user else 0
         btn.append([
             InlineKeyboardButton(text=f"📃 1/{math.ceil(int(total_results) / 10)}", callback_data="pages"),
-            InlineKeyboardButton(text="NEXT ▶️", callback_data=f"next_{req}_{key}_{offset}")
+            styled_button(text="NEXT ▶️", callback_data=f"next_{req}_{key}_{offset}", style="success")
         ])
     else:
         btn.append([InlineKeyboardButton(text="📃 1/1", callback_data="pages")])
 
+    imdb_started = search_profile.start()
     imdb = await get_poster(search, file=(files[0]).file_name) if settings["imdb"] else None
+    if search_stats is not None:
+        if settings["imdb"]:
+            search_stats["imdb_ms"] = search_profile.elapsed_ms(imdb_started)
+        search_profile.log(message.from_user, search, search_stats, search_started, len(files))
     TEMPLATE = settings['template']
     if imdb:
         cap = TEMPLATE.format(
@@ -999,7 +1398,8 @@ async def auto_filter(client, msg, spoll=False):
                 disable_web_page_preview=True
             )
         else:
-            autodel = await message.reply_text(cap, reply_markup=InlineKeyboardMarkup(btn))
+            autodel = await message.reply_text(cap, reply_markup=InlineKeyboardMarkup(btn),
+                                               disable_web_page_preview=True)
 
         result_message = autodel
 
@@ -1018,75 +1418,64 @@ async def auto_filter(client, msg, spoll=False):
 #SPELL CHECK RE EDITED BY GOUTHAMSER
 async def advantage_spell_chok(client, msg):
     mv_id = msg.id
-    mv_rqst = msg.text
+    # Symbol-free query for IMDb/Google lookups ("O.M: ..." must not fail here).
+    mv_rqst = normalize_search_query(msg.text) or (msg.text or "").strip()
     reqstr1 = msg.from_user.id if msg.from_user else 0
     query = re.sub(
         r"\b(pl(i|e)*?(s|z+|ease|se|ese|(e+)s(e)?)|((send|snd|giv(e)?|gib)(\sme)?)|movie(s)?|new|latest|br((o|u)h?)*|^h(e|a)?(l)*(o)*|mal(ayalam)?|t(h)?amil|file|that|find|und(o)*|kit(t(i|y)?)?o(w)?|thar(u)?(o)*w?|kittum(o)*|aya(k)*(um(o)*)?|full\smovie|any(one)|with\ssubtitle(s)?)",
         "", msg.text, flags=re.IGNORECASE)  # plis contribute some common words
     query = query.strip() + " movie"
     try:
-        movies = await get_poster(mv_rqst, bulk=True)
+        movies = await asyncio.wait_for(get_poster(mv_rqst, bulk=True), timeout=1.2)
     except Exception as e:
         logger.exception(e)
-        # quote_plus percent-encodes unicode/emoji/newlines; Telegram rejects
-        # raw non-ASCII button URLs with BUTTON_URL_INVALID.
-        reqst_gle = quote_plus(mv_rqst)
+        # Language rows only: the no-result builder adds Get Right Spelling,
+        # Google Search and Report rows itself (Google here would duplicate).
         button = [[
-                 InlineKeyboardButton('ENG', callback_data='esp'),
-                 InlineKeyboardButton('MAL', callback_data='msp'),
-                 InlineKeyboardButton('HIN', callback_data='hsp'),
-                 InlineKeyboardButton('TAM', callback_data='tsp')
-        ],[
-                 InlineKeyboardButton('🔍 ɢᴏᴏɢʟᴇ 🔎', url=f"https://www.google.com/search?q={reqst_gle}")
-             ]]
+                 styled_button('ENG', callback_data='esp', style='success'),
+                 styled_button('MAL', callback_data='msp', style='primary'),
+                 styled_button('HIN', callback_data='hsp', style='danger'),
+                 styled_button('TAM', callback_data='tsp', style='success')
+        ]]
         
-        k = await msg.reply_text(
-            text=script.SPOLL_NOT_FND, #IN SCRIPT CHANGE DONOT CHANGE CODE
-            reply_markup=InlineKeyboardMarkup(button),
-            reply_to_message_id=msg.id
-        )
-        _run_in_background(_delete_later(k, 45))
-        return
+        # Improved no-result message: Get Right Spelling + Google + one-time
+        # Report, with the language rows kept below them.
+        return await _send_no_result(client, msg, extra_rows=button)
     movielist = []
     if not movies:
-        # quote_plus percent-encodes unicode/emoji/newlines; Telegram rejects
-        # raw non-ASCII button URLs with BUTTON_URL_INVALID.
-        reqst_gle = quote_plus(mv_rqst)
+        # Language rows only: the no-result builder adds Get Right Spelling,
+        # Google Search and Report rows itself (Google here would duplicate).
         button = [[
-                 InlineKeyboardButton('ENG', callback_data='esp'),
-                 InlineKeyboardButton('MAL', callback_data='msp'),
-                 InlineKeyboardButton('HIN', callback_data='hsp'),
-                 InlineKeyboardButton('TAM', callback_data='tsp')
-        ],[
-                 InlineKeyboardButton('🔍 ɢᴏᴏɢʟᴇ 🔎', url=f"https://www.google.com/search?q={reqst_gle}")
-             ]]
+                 styled_button('ENG', callback_data='esp', style='success'),
+                 styled_button('MAL', callback_data='msp', style='primary'),
+                 styled_button('HIN', callback_data='hsp', style='danger'),
+                 styled_button('TAM', callback_data='tsp', style='success')
+        ]]
         
-        k = await msg.reply_text(
-            text=script.SPOLL_NOT_FND, 
-            reply_markup=InlineKeyboardMarkup(button),
-            reply_to_message_id=msg.id
-        )
-        _run_in_background(_delete_later(k, 60))
-        return
+        # Improved no-result message: Get Right Spelling + Google + one-time
+        # Report, with the language rows kept below them.
+        return await _send_no_result(client, msg, extra_rows=button)
     movielist = [movie.get('title') for movie in movies if movie.get('title')]
     if not movielist:
-        return
+        return await _send_no_result(client, msg)
 
     key = (msg.chat.id, mv_id)
     SPELL_CHECK[key] = movielist
     btn = [
         [
-            InlineKeyboardButton(
+            styled_button(
                 text=movie_name.strip(),
                 callback_data=f"spol#{reqstr1}#{k}",
+                style="primary",
             )
         ]
         for k, movie_name in enumerate(movielist)
     ]
-    btn.append([InlineKeyboardButton(text="✘ ᴄʟᴏsᴇ ✘", callback_data=f'spol#{reqstr1}#close_spellcheck')])
+    btn.append([styled_button(text="✘ ᴄʟᴏsᴇ ✘", callback_data=f'spol#{reqstr1}#close_spellcheck', style="danger")])
     spell_check_del = await msg.reply_text(
-        text="<b>Sᴘᴇʟʟɪɴɢ Mɪꜱᴛᴀᴋᴇ Bʀᴏ ‼️\n\nᴅᴏɴ'ᴛ ᴡᴏʀʀʏ 😊 Cʜᴏᴏꜱᴇ ᴛʜᴇ ᴄᴏʀʀᴇᴄᴛ ᴏɴᴇ ʙᴇʟᴏᴡ 👇</b>",
+        text="<blockquote><b>Sᴘᴇʟʟɪɴɢ Mɪꜱᴛᴀᴋᴇ Bʀᴏ ‼️\n\nᴅᴏɴ'ᴛ ᴡᴏʀʀʏ 😊 Cʜᴏᴏꜱᴇ ᴛʜᴇ ᴄᴏʀʀᴇᴄᴛ ᴏɴᴇ ʙᴇʟᴏᴡ 👇</b></blockquote>",
         reply_markup=InlineKeyboardMarkup(btn),
+        parse_mode=enums.ParseMode.HTML,
         reply_to_message_id=msg.id
     )
     _run_in_background(_expire_spell_check(spell_check_del, key, movielist))

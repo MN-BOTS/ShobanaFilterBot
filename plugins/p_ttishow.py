@@ -1,3 +1,6 @@
+import asyncio
+import logging
+
 from pyrogram import Client, filters, enums
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from pyrogram.errors.exceptions.bad_request_400 import MessageTooLong, PeerIdInvalid
@@ -6,10 +9,15 @@ from info import (
     POSTGRES_STORAGE_LIMIT_BYTES,
 )
 from database.users_chats_db import db
-from database.ia_filterdb import Media
+from database.ia_filterdb import Media, storage_report
 from utils import get_size, temp, get_settings
+import stats_report
+from stats_report import totals as storage_totals
+from plugins.admin_guard import reports_errors
 from Script import script
 from pyrogram.errors import ChatAdminRequired
+
+logger = logging.getLogger(__name__)
 
 MONGO_DB_CAP_BYTES = 536870912
 MONGO_DB_COUNT = len([u for u in (DATABASE_URI, DATABASE_URI2, DATABASE_URI3, DATABASE_URI4, DATABASE_URI5) if u])
@@ -146,25 +154,60 @@ async def re_enable_chat(bot, message):
     await message.reply("Chat Successfully re-enabled")
 
 
+async def _or_none(call, default=None, timeout=12):
+    """Await a database read, but never longer than ``timeout``."""
+    try:
+        return await asyncio.wait_for(call, timeout)
+    except Exception:
+        logger.exception('/stats: a database read did not finish')
+        return default
+
+
+def stats_message(files, users, chats, size, free, rows=()):
+    """The `/stats` text: totals plus one short line per database."""
+    return stats_report.message(script.STATUS_TXT, files, users, chats, size, free,
+                                list(rows or ()),
+                                MONGO_DB_CAP_BYTES if DATABASE_URI else None)
+
+
 @Client.on_message(filters.command('stats') & filters.incoming)
+@reports_errors('/stats')
 async def get_stats(bot, message):
+    logger.info('/stats asked by %s', message.from_user.id if message.from_user else '?')
     if message.from_user.id in ADMINS:
         rju = await message.reply('<b>𝙰𝙲𝙲𝙴𝚂𝚂𝙸𝙽𝙶 𝚂𝚃𝙰𝚃𝚄𝚂 𝙳𝙴𝚃𝙰𝙸𝙻𝚂...</b>')
-        total_users = await db.total_users_count()
-        totl_chats = await db.total_chat_count()
-        files = await Media.count_documents()
-        size = await db.get_db_size()
+        # The bot's own database can be the one that is over its quota and silent:
+        # every read has a deadline, so the message always becomes a report.
+        total_users = await _or_none(db.total_users_count())
+        totl_chats = await _or_none(db.total_chat_count())
+        rows = []
+        try:
+            rows = await asyncio.wait_for(storage_report(sample=0), 15)
+        except Exception:
+            rows = []
+        files, used = storage_totals(rows)
+        if files is None:
+            # A database did not answer: fall back to the slow, always-correct path.
+            try:
+                files = await asyncio.wait_for(Media.count_documents(), 15)
+            except Exception:
+                files = None
+            used = await _or_none(db.get_db_size(), 0)
         if DATABASE_URI:
-            free_value = max(0, (MONGO_DB_CAP_BYTES * max(MONGO_DB_COUNT, 1)) - size)
-            free = get_size(free_value)
+            databases = len(rows) if rows else max(MONGO_DB_COUNT, 1)
+            free = get_size(max(0, (MONGO_DB_CAP_BYTES * databases) - used))
         else:
             if POSTGRES_STORAGE_LIMIT_BYTES > 0:
-                free_value = max(0, POSTGRES_STORAGE_LIMIT_BYTES - size)
-                free = get_size(free_value)
+                free = get_size(max(0, POSTGRES_STORAGE_LIMIT_BYTES - used))
             else:
                 free = "Plan based (set POSTGRES_STORAGE_LIMIT_BYTES)"
-        size = get_size(size)
-        await rju.edit(script.STATUS_TXT.format(files, total_users, totl_chats, size, free))
+        try:
+            await rju.edit(stats_message(files, total_users, totl_chats,
+                                         get_size(used), free, rows))
+        except Exception:
+            logger.exception('/stats could not edit its message')
+            await message.reply(stats_message(files, total_users, totl_chats,
+                                              get_size(used), free, rows))
     else:
         k = await message.reply_text("<b>Sᴏʀʀʏ ᴛʜɪꜱ ᴄᴏᴍᴍᴀɴᴅ ᴏɴʟʏ ᴀᴅᴍɪɴꜱ</b>")        
         await asyncio.sleep(10)
@@ -172,8 +215,6 @@ async def get_stats(bot, message):
         await message.delete()
 
 
-# a function for trespassing into others groups, Inspired by a Vazha
-# Not to be used , But Just to showcase his vazhatharam.
 @Client.on_message(filters.command('invite') & filters.user(ADMINS))
 async def gen_invite(bot, message):
     if len(message.command) == 1:
